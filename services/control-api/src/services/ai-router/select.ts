@@ -75,7 +75,7 @@ export const CANONICAL_IMAGE_MODEL_ROUTES: Readonly<Record<string, RouterName>> 
   'google/gemini-2.5-flash-image':         'provider-secondary',
   'google/gemini-3.1-flash-lite-image':    'openrouter',
   'google/gemini-3.1-flash-image':         'openrouter',
-  'google/gemini-3-pro-image':             'openrouter',
+  'google/gemini-3-pro-image':             'provider-secondary',
   // sourceful/riverflow-v2.5-pro removed: requires `aspect_ratio` (not `size`)
   // on /api/v1/images/generations and returns 422 for OpenAI-Images-shape requests.
   // Re-enable once we add per-model param mapping (size → aspect_ratio) at the adapter.

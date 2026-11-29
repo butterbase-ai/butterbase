@@ -10,7 +10,7 @@ const legacy: ImageModel = { endpoint: 'images/generations', params: {
 } };
 const legacyIds = new Set([
   'openai/gpt-image-2', 'openai/gpt-image-1', 'openai/gpt-image-1-mini',
-  'google/gemini-3.1-flash-lite-image', 'google/gemini-3.1-flash-image', 'google/gemini-3-pro-image',
+  'google/gemini-3.1-flash-lite-image', 'google/gemini-3.1-flash-image',
   'black-forest-labs/flux.2-pro', 'black-forest-labs/flux.2-max',
   'black-forest-labs/flux.2-flex', 'black-forest-labs/flux.2-klein-4b',
 ]);
