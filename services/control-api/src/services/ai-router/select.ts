@@ -47,6 +47,13 @@ function score(r: CatalogRouter): number {
 const PREFERRED_ROUTER_BY_MODEL: Readonly<Record<string, RouterName>> = {
   'bytedance/seedance-2.0': 'provider-tertiary',
   'bytedance/seedance-2.0-fast': 'provider-tertiary',
+  // ImaRouter (secondary) is the preferred path for H3/H3-Max. These models
+  // have empty pricing variants (billing via amount_usd from the poll response);
+  // without an explicit preference, the ranker would put openrouter first
+  // (alphabetically before provider-secondary at equal score). OpenRouter
+  // remains the cascade fallback when ImaRouter is unavailable.
+  'minimax/hailuo-3':     'provider-secondary',
+  'minimax/hailuo-3-max': 'provider-secondary',
   // Qwen/provider-quaternary pins removed 2026-09-30: the Alibaba coupon expired
   // 2026-09-23. Keeping the pins after expiry routes calls to DashScope at
   // butterbase's cost while OpenRouter/provider-tertiary serve the same models.
