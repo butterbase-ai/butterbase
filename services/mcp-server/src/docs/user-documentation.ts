@@ -2044,7 +2044,7 @@ Streams \`video/mp4\` bytes. The \`?index=\` parameter selects among multiple ou
 
 **Wrong endpoint guard:** If you POST a video model to \`/chat/completions\`, you'll get \`400 USE_VIDEO_ENDPOINT\` with the right path in the message.
 
-**Choosing a model:** Video models appear alongside chat / embedding models in \`GET /v1/{app_id}/ai/models\`. Video IDs commonly start with provider prefixes such as \`bytedance/seedance-\`, \`kwaivgi/kling-\`, \`pixverse/\`, or \`google/veo-\`.
+**Choosing a model:** Video models appear alongside chat / embedding models in \`GET /v1/{app_id}/ai/models\`. Video IDs commonly start with provider prefixes such as \`bytedance/seedance-\`, \`kwaivgi/kling-\`, \`pixverse/\`, \`google/veo-\`, or \`sand-ai/\`.
 
 **MCP shortcut:** Through the \`manage_ai\` MCP tool, use \`{ action: "submit_video", ... }\` and \`{ action: "poll_video", ... }\`.
 
