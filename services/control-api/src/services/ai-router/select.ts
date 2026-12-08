@@ -54,6 +54,7 @@ const PREFERRED_ROUTER_BY_MODEL: Readonly<Record<string, RouterName>> = {
   // remains the cascade fallback when ImaRouter is unavailable.
   'minimax/hailuo-3':     'provider-secondary',
   'minimax/hailuo-3-max': 'provider-secondary',
+  'sand-ai/magi-2':       'provider-secondary',
   // Qwen/provider-quaternary pins removed 2026-09-30: the Alibaba coupon expired
   // 2026-09-23. Keeping the pins after expiry routes calls to DashScope at
   // butterbase's cost while OpenRouter/provider-tertiary serve the same models.
