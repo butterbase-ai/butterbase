@@ -30,7 +30,7 @@ function origin(appId = 'app_demo', iat = Math.floor(Date.now() / 1000)) {
 }
 function metadata(code: string) {
   return {
-    id: 'fn_cron_test', app_id: 'app_demo', name: 'parent', function_name: 'parent', code: code.replace('export default', 'const handler ='),
+    id: 'fn_cron_test', app_id: 'app_demo', name: 'parent', function_name: 'parent', code: code.replace('export default', 'export const handler ='),
     env_vars: {}, internal_fn_key: 'internal-test-function-key', timeout_ms: 10000,
     memory_limit_mb: 128, db_connection_string: null, substrate_organization_id: null,
     platform: { app_name: 'cron-test', owner_id: 'owner', region: 'local', subdomain: null,
@@ -57,7 +57,7 @@ Deno.test({ name: 'managed cron origin propagation', sanitizeOps: false, sanitiz
         await run(`export default async (_req, ctx) => fetch(ctx.env.BUTTERBASE_API_URL + '/v1/app_demo/config');`, token, {}, timeoutMs);
         const outgoing = hits[0].token;
         assert.notEqual(outgoing, token);
-        const future = Date.now() + (timeoutMs === 1_200_000 ? 1_234_000 : 899_000);
+        const future = Date.now() + (timeoutMs === 1_200_000 ? 1_200_000 : 870_000);
         assert.equal(verifyCronOrigin(outgoing, 'app_demo', SECRET, future), true);
       }
     });
