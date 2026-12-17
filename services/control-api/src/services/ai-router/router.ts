@@ -77,13 +77,22 @@ export async function acquireWithAudit(
   ctx: RouteContext,
   reservedUsd: number,
   ttlSeconds: number,
+  /**
+   * Reserve-small only: the part of this call's charge (with markup) that is
+   * certain before it runs — prompt tokens at the input rate. Admission
+   * requires `balance - knownCostUsd >= floor`, so a large-context request
+   * can't be admitted on a near-zero balance and settle dollars below it.
+   * Pass 0 where nothing is known up front. Never held; the lease stays nominal.
+   */
+  knownCostUsd: number,
 ): Promise<ReturnType<typeof acquireForEstimatedCost>> {
   try {
     if (config.aiRouter.reserveSmallEnabled) {
-      // reservedUsd is deliberately ignored: admission is the credit floor and
-      // the true cost is charged at settle.
+      // reservedUsd (a padded worst case) is deliberately ignored: admission is
+      // the credit floor plus the call's known cost, and the true cost is
+      // charged at settle.
       return await acquireNominal(
-        ctx.platformPool, ctx.userId, ctx.organizationId, ctx.region, ttlSeconds,
+        ctx.platformPool, ctx.userId, ctx.organizationId, ctx.region, ttlSeconds, knownCostUsd,
       );
     }
     return await acquireForEstimatedCost(
@@ -219,6 +228,8 @@ export async function routeChatCompletion(ctx: RouteContext, req: ChatCompletion
   const maxTokens = req.max_tokens ?? 4096;
   const worstUsd = estimateWorstCaseUsd(ranked[0], promptTokens, maxTokens);
   const reservedUsd = worstUsd * (1 + ctx.markupPct / 100);
+  // Prompt cost is known before the call; completion cost is not.
+  const knownCostUsd = estimateWorstCaseUsd(ranked[0], promptTokens, 0) * (1 + ctx.markupPct / 100);
 
   // A promo-covered call is paid for by a provider coupon, not the caller's
   // credits. Skip the lease entirely rather than leasing and refunding: a lease
@@ -236,7 +247,7 @@ export async function routeChatCompletion(ctx: RouteContext, req: ChatCompletion
   let covered = fundedRouter !== null && ranked.some((r) => r.name === fundedRouter);
   let lease = covered
     ? null
-    : await acquireWithAudit(ctx, reservedUsd, leaseTtlSeconds(maxTokens));
+    : await acquireWithAudit(ctx, reservedUsd, leaseTtlSeconds(maxTokens), knownCostUsd);
 
   /**
    * Take a lease mid-flight when a covered call is about to leave its funded
@@ -246,7 +257,7 @@ export async function routeChatCompletion(ctx: RouteContext, req: ChatCompletion
   const dropCoverageAndLease = async (): Promise<void> => {
     covered = false;
     if (!lease) {
-      lease = await acquireWithAudit(ctx, reservedUsd, leaseTtlSeconds(maxTokens));
+      lease = await acquireWithAudit(ctx, reservedUsd, leaseTtlSeconds(maxTokens), knownCostUsd);
     }
   };
 
@@ -575,7 +586,8 @@ export async function routeEmbedding(ctx: RouteContext, req: EmbeddingRequest): 
   const worstUsd = (promptTokens / 1_000_000) * ranked[0].promptPricePerMtok;
   const reservedUsd = worstUsd * (1 + ctx.markupPct / 100);
 
-  const lease = await acquireWithAudit(ctx, reservedUsd, 60);
+  // Embeddings bill input tokens only, so the whole estimate is known cost.
+  const lease = await acquireWithAudit(ctx, reservedUsd, 60, reservedUsd);
 
   const fallbackChain: string[] = [];
   let result: AdapterResult | null = null;
@@ -864,7 +876,9 @@ export async function routeDecision(ctx: RouteContext, rawReq: DecisionRequest):
   const holdTokens = estimatedTokens * DECISION_HOLD_TOKEN_MULTIPLIER
     + DECISION_HOLD_TOKENS_PER_QUESTION * Object.keys(req.questions).length;
   const reservedUsd = (holdTokens / 1_000_000) * ranked[0].promptPricePerMtok * (1 + ctx.markupPct / 100);
-  const lease = await acquireWithAudit(ctx, reservedUsd, 60);
+  // Admission uses the unpadded estimate: the padding is hold-only.
+  const knownCostUsd = (estimatedTokens / 1_000_000) * ranked[0].promptPricePerMtok * (1 + ctx.markupPct / 100);
+  const lease = await acquireWithAudit(ctx, reservedUsd, 60, knownCostUsd);
 
   const fallbackChain: string[] = [];
   let result: AdapterResult | null = null;
@@ -1186,7 +1200,9 @@ export async function routeVideoSubmit(
 
   const estimatedUsd = estimateVideoCostUsd(entry, req);
   const reservedUsd = estimatedUsd * (1 + ctx.markupPct / 100);
-  const lease = await acquireWithAudit(ctx, reservedUsd, videoLeaseTtlSeconds());
+  // Video estimates are padded upper bounds (default $3 for unknown SKUs), not
+  // known cost, so admission stays on the bare floor here.
+  const lease = await acquireWithAudit(ctx, reservedUsd, videoLeaseTtlSeconds(), 0);
 
   const fallbackChain: string[] = [];
   let submitted: { result: VideoSubmitResult; router: RouterName } | null = null;
@@ -1361,7 +1377,9 @@ export async function routeImageSubmit(
 
   const estimatedCostUsd = estimateImageCostUsd(entry, req);
   const reservedUsd = estimatedCostUsd * (1 + ctx.markupPct / 100);
-  const lease = await acquireWithAudit(ctx, reservedUsd, imageLeaseTtlSeconds());
+  // Image estimates are the highest-priced variant (an upper bound), so
+  // admission stays on the bare floor here.
+  const lease = await acquireWithAudit(ctx, reservedUsd, imageLeaseTtlSeconds(), 0);
 
   const fallbackChain: string[] = [];
   let submitted: { result: ImageSubmitResult; router: RouterName } | null = null;
