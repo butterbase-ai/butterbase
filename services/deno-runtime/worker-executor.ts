@@ -418,8 +418,14 @@ export function buildWorkerCode(
       };
     }
 
-    // User's function code
-    ${metadata.code}
+    // Load user code via dynamic import so its own static imports run with the
+    // env stub already in place. Static imports hoist before body code; a
+    // dynamic import() call does not — it fires here, in-order.
+    const __userBlob = new Blob([${JSON.stringify(metadata.code)}], { type: "application/typescript" });
+    const __userBlobUrl = URL.createObjectURL(__userBlob);
+    const __userModule = await import(__userBlobUrl);
+    const handler = __userModule.handler ?? __userModule.default;
+    URL.revokeObjectURL(__userBlobUrl);
 
     // Execution wrapper - only create Pool if dbUrl is available
     const dbUrl = "${context.dbUrl}";

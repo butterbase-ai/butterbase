@@ -13,7 +13,7 @@ const metadata = {
   app_id: "app_bytes_test",
   name: "echo",
   function_name: "echo",
-  code: `async function handler(request) {
+  code: `export async function handler(request) {
     const hasBody = request.body !== null;
     const bytes = hasBody ? new Uint8Array(await request.arrayBuffer()) : null;
     return new Response(bytes, { headers: {

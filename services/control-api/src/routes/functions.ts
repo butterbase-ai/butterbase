@@ -168,6 +168,17 @@ export async function registerFunctionRoutes(fastify: FastifyInstance) {
       }));
     }
 
+    // Reject data: URI imports — static data: imports hoist before the worker's
+    // env stub and can read host environment variables before the sandbox runs.
+    if (/import\s+["']data:/i.test(body.code) || /from\s+["']data:/i.test(body.code)) {
+      return reply.status(400).send(createAgentError({
+        code: VALIDATION_INVALID_SCHEMA,
+        message: 'data: URI imports are not supported in Butterbase functions',
+        remediation: 'Use https:// URLs for external modules or inline shared code directly.',
+        documentation_url: getDocUrl(VALIDATION_INVALID_SCHEMA),
+      }));
+    }
+
     // Reject reserved BUTTERBASE_* keys — matches PATCH .../env and
     // PATCH /v1/:appId/env so all env-write surfaces agree.
     if (body.envVars) {
