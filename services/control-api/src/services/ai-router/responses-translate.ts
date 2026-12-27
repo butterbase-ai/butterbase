@@ -149,7 +149,7 @@ export interface ResponsesResponseBody {
     namespace?: string;
     arguments: string;
   }>;
-  usage: { input_tokens: number; output_tokens: number; total_tokens: number; reasoning_tokens?: number };
+  usage: { input_tokens: number; output_tokens: number; total_tokens: number; reasoning_tokens?: number; cost?: number };
 }
 
 type CCResponse = {
@@ -166,6 +166,7 @@ type CCResponse = {
     prompt_tokens: number;
     completion_tokens: number;
     completion_tokens_details?: { reasoning_tokens?: number };
+    cost?: number;
   };
 };
 
@@ -192,6 +193,8 @@ export function chatCompletionResponseToResponses(args: {
   };
   const reasoningTokens = u.completion_tokens_details?.reasoning_tokens;
   if (typeof reasoningTokens === 'number') usage.reasoning_tokens = reasoningTokens;
+  // What we charged (set by the chat router), never an upstream price.
+  if (typeof u.cost === 'number') usage.cost = u.cost;
   return {
     id: args.id, object: 'response', created_at: args.createdAt, status: 'completed',
     model: args.model, previous_response_id: args.previousResponseId,

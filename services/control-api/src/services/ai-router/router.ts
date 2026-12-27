@@ -22,6 +22,7 @@ import { promoFundedRouter, recordPromoSpend } from './promo-coverage-registry.j
 import { writeAiUsageRow } from './usage-log.js';
 import { classifyCostSource, type CostSource } from './cost-source.js';
 import { pickProviderCost } from './adapters/openrouter.js';
+import { rewriteSseCost, withChargedCost } from './charged-cost.js';
 import { logAuditEvent } from '../audit/audit-events-service.js';
 import { maybeTriggerAutoRefill } from '../auto-refill-service.js';
 import { maybeSendCreditsEmail } from '../credits-email.js';
@@ -426,6 +427,7 @@ export async function routeChatCompletion(ctx: RouteContext, req: ChatCompletion
         latency_ms: t1 - t0,
         status: result.status,
       }));
+      return covered ? 0 : chargedCredits;
     }, result.costFetcher);
     return { status: result.status, stream: wrapped, chosen: chosenRouter };
   }
@@ -472,7 +474,8 @@ export async function routeChatCompletion(ctx: RouteContext, req: ChatCompletion
     status: result.status,
   }));
 
-  return { status: result.status, body: result.body, chosen: chosenRouter };
+  // Report what we charged, never the upstream's own price.
+  return { status: result.status, body: withChargedCost(result.body, covered ? 0 : chargedCredits), chosen: chosenRouter };
 }
 
 interface StreamUsage {
@@ -484,70 +487,56 @@ interface StreamUsage {
 
 export function wrapStreamForSettlement(
   upstream: ReadableStream<Uint8Array>,
-  onComplete: (usage: StreamUsage, providerCostUsd: number | null) => Promise<void>,
+  // Resolves to the credits charged, which the final usage chunk then reports
+  // as `usage.cost` (upstream's own cost is never passed through).
+  onComplete: (usage: StreamUsage, providerCostUsd: number | null) => Promise<number | null | void>,
   costFetcher?: () => Promise<number | null>,
 ): ReadableStream<Uint8Array> {
-  const decoder = new TextDecoder();
   let promptTokens = 0, completionTokens = 0, providerCost: number | null = null;
   let cacheReadInputTokens = 0, cacheCreationInputTokens = 0;
-  let lineBuffer = '';
 
-  const settle = async () => {
+  const settle = async (): Promise<number | null> => {
     // Only invoke costFetcher when the in-stream usage events never carried a cost.
     if (providerCost === null && costFetcher) {
       try { providerCost = await costFetcher(); } catch (e) { console.error('[router] costFetcher:', e); }
     }
-    try { await onComplete({ promptTokens, completionTokens, cacheReadInputTokens, cacheCreationInputTokens }, providerCost); }
-    catch (e) { console.error('[router] stream settle:', e); }
+    try {
+      const charged = await onComplete({ promptTokens, completionTokens, cacheReadInputTokens, cacheCreationInputTokens }, providerCost);
+      return typeof charged === 'number' ? charged : null;
+    } catch (e) {
+      console.error('[router] stream settle:', e);
+      return null;
+    }
   };
 
-  return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const reader = upstream.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) { await settle(); controller.close(); return; }
-          lineBuffer += decoder.decode(value, { stream: true });
-          const parts = lineBuffer.split('\n');
-          lineBuffer = parts.pop() ?? '';
-          for (const line of parts) {
-            if (!line.startsWith('data: ')) continue;
-            const data = line.slice(6).trim();
-            if (!data || data === '[DONE]') continue;
-            try {
-              const parsed = JSON.parse(data) as any;
-              if (parsed.usage) {
-                const u = parsed.usage;
-                const details = u.prompt_tokens_details;
-                const cacheRead = details?.cached_tokens ?? 0;
-                const hasImaRouterFields =
-                  typeof u.claude_cache_creation_5_m_tokens === 'number' ||
-                  typeof u.claude_cache_creation_1_h_tokens === 'number';
-                const cacheWrite5m = u.claude_cache_creation_5_m_tokens ?? 0;
-                const cacheWrite1h = u.claude_cache_creation_1_h_tokens ?? 0;
-                const cacheCreate = hasImaRouterFields
-                  ? cacheWrite5m + cacheWrite1h
-                  : (details?.cache_write_tokens ?? 0);
-                const rawPromptTokens = u.prompt_tokens ?? 0;
-                if (rawPromptTokens > 0) {
-                  promptTokens = hasImaRouterFields ? rawPromptTokens + cacheRead : rawPromptTokens;
-                }
-                completionTokens = u.completion_tokens ?? completionTokens;
-                cacheReadInputTokens = cacheRead;
-                cacheCreationInputTokens = cacheCreate;
-                const c = pickProviderCost(u);
-                if (c !== null) providerCost = c;
-              }
-            } catch { /* ignore non-JSON */ }
-          }
-          controller.enqueue(value);
-        }
-      } catch (err) {
-        controller.error(err);
-        await settle();
+  return rewriteSseCost(upstream, {
+    observe: (parsed: any) => {
+      if (!parsed?.usage) return;
+      const u = parsed.usage;
+      const details = u.prompt_tokens_details;
+      const cacheRead = details?.cached_tokens ?? 0;
+      const hasImaRouterFields =
+        typeof u.claude_cache_creation_5_m_tokens === 'number' ||
+        typeof u.claude_cache_creation_1_h_tokens === 'number';
+      const cacheWrite5m = u.claude_cache_creation_5_m_tokens ?? 0;
+      const cacheWrite1h = u.claude_cache_creation_1_h_tokens ?? 0;
+      const cacheCreate = hasImaRouterFields
+        ? cacheWrite5m + cacheWrite1h
+        : (details?.cache_write_tokens ?? 0);
+      const rawPromptTokens = u.prompt_tokens ?? 0;
+      if (rawPromptTokens > 0) {
+        promptTokens = hasImaRouterFields ? rawPromptTokens + cacheRead : rawPromptTokens;
       }
+      completionTokens = u.completion_tokens ?? completionTokens;
+      cacheReadInputTokens = cacheRead;
+      cacheCreationInputTokens = cacheCreate;
+      const c = pickProviderCost(u);
+      if (c !== null) providerCost = c;
     },
+    isCostCarrier: (json: any) => typeof json?.usage === 'object' && json.usage !== null,
+    isTerminal: (data: string | null) => data !== null && data.trim() === '[DONE]',
+    applyCost: (json: any, charged: number | null) => withChargedCost(json, charged),
+    settle,
   });
 }
 
@@ -931,14 +920,7 @@ export async function routeDecision(ctx: RouteContext, rawReq: DecisionRequest):
   }));
 
   // Pass-through body; only usage.cost is replaced with what we charged.
-  let body = result.body;
-  if (body && typeof body === 'object' && !Array.isArray(body)) {
-    const b = body as Record<string, unknown>;
-    if (b.usage && typeof b.usage === 'object') {
-      body = { ...b, usage: { ...(b.usage as Record<string, unknown>), cost: chargedCredits } };
-    }
-  }
-  return { status: result.status, body };
+  return { status: result.status, body: withChargedCost(result.body, chargedCredits) };
 }
 
 /**

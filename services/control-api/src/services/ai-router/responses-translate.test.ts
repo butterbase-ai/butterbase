@@ -150,3 +150,17 @@ describe('namespace tools', () => {
     });
   });
 });
+
+describe('chatCompletionResponseToResponses — charged cost', () => {
+  it('carries the charged usage.cost from the chat router through', () => {
+    const body = chatCompletionResponseToResponses({
+      id: 'rsp_c', model: 'm', createdAt: 1, previousResponseId: null,
+      cc: {
+        id: 'cc_c',
+        choices: [{ message: { role: 'assistant', content: 'x' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 1, completion_tokens: 2, cost: 0.004 },
+      } as any,
+    });
+    expect(body.usage).toEqual({ input_tokens: 1, output_tokens: 2, total_tokens: 3, cost: 0.004 });
+  });
+});

@@ -19,7 +19,7 @@ export function translateCcStreamToResponsesSse(args: {
   let buffer = '';
   let opened = false;
   let textAcc = '';
-  let usage: { prompt_tokens?: number; completion_tokens?: number } | null = null;
+  let usage: { prompt_tokens?: number; completion_tokens?: number; cost?: number } | null = null;
   /**
    * Streamed tool calls, keyed by the upstream `tool_calls[].index`. Chat
    * Completions splits `function.arguments` across chunks, so the fragments are
@@ -182,6 +182,8 @@ export function translateCcStreamToResponsesSse(args: {
           input_tokens: usage?.prompt_tokens ?? 0,
           output_tokens: usage?.completion_tokens ?? 0,
           total_tokens: (usage?.prompt_tokens ?? 0) + (usage?.completion_tokens ?? 0),
+          // What we charged (set by the chat router on its final usage chunk).
+          ...(typeof usage?.cost === 'number' ? { cost: usage.cost } : {}),
         },
       };
       controller.enqueue(evt('response.completed', { response: final }));

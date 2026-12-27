@@ -254,3 +254,19 @@ describe('namespaced tool calls', () => {
     expect(final.output[0].namespace).toBeUndefined();
   });
 });
+
+describe('translateCcStreamToResponsesSse — charged cost', () => {
+  it('puts the chat router\'s charged cost on the completed response usage', async () => {
+    let captured: any = null;
+    await collect(translateCcStreamToResponsesSse({
+      id: 'rsp_c', model: 'm', createdAt: 0,
+      ccStream: streamOf([
+        'data: {"id":"1","choices":[{"delta":{"content":"hi"}}]}\n\n',
+        'data: {"id":"1","choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"cost":0.003}}\n\n',
+        'data: [DONE]\n\n',
+      ].join('')),
+      onClose: async (b) => { captured = b; },
+    }));
+    expect(captured.usage).toEqual({ input_tokens: 1, output_tokens: 1, total_tokens: 2, cost: 0.003 });
+  });
+});

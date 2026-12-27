@@ -158,7 +158,7 @@ type CCResponse = {
     message: { role: 'assistant'; content: string | null; tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }> };
     finish_reason: 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'function_call';
   }>;
-  usage: { prompt_tokens: number; completion_tokens: number };
+  usage: { prompt_tokens: number; completion_tokens: number; cost?: number };
 };
 
 export interface MessagesResponseBody {
@@ -169,7 +169,7 @@ export interface MessagesResponseBody {
   content: Array<{ type: 'text'; text: string } | { type: 'tool_use'; id: string; name: string; input: unknown }>;
   stop_reason: 'end_turn' | 'max_tokens' | 'tool_use' | 'stop_sequence';
   stop_sequence: string | null;
-  usage: { input_tokens: number; output_tokens: number };
+  usage: { input_tokens: number; output_tokens: number; cost?: number };
 }
 
 export function chatCompletionResponseToMessages(model: string, body: CCResponse): MessagesResponseBody {
@@ -188,6 +188,10 @@ export function chatCompletionResponseToMessages(model: string, body: CCResponse
   return {
     id: body.id, type: 'message', role: 'assistant', model, content,
     stop_reason, stop_sequence: null,
-    usage: { input_tokens: body.usage.prompt_tokens, output_tokens: body.usage.completion_tokens },
+    usage: {
+      input_tokens: body.usage.prompt_tokens, output_tokens: body.usage.completion_tokens,
+      // What we charged (set by the chat router), never an upstream price.
+      ...(typeof body.usage.cost === 'number' ? { cost: body.usage.cost } : {}),
+    },
   };
 }
