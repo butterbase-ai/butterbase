@@ -17,7 +17,7 @@ vi.mock('../services/actor-providers/billing.js', () => ({
 vi.mock('../services/region-resolver.js', () => ({
   resolveAppHomeRegion: vi.fn(async () => 'us-east-1'),
   getRuntimeDbForApp: vi.fn(async () => ({
-    query: vi.fn(async () => ({ rows: [{ owner_id: 'u_1' }] })),
+    query: vi.fn(async () => ({ rows: [{ owner_id: 'u_1', organization_id: 'org_1' }] })),
   })),
 }));
 vi.mock('../services/app-resolver.js', () => ({

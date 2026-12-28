@@ -26,7 +26,7 @@ function model(id: string, modality: 'image' | 'video' | 'chat'): CatalogEntry {
 }
 beforeEach(async () => {
   config.aiRouter.enabled = true; config.aiRouter.openrouterApiKey = 'test-only'; f.enabled = true;
-  f.entries = [model('google/gemini-3-pro-image', 'image'), model('example/unwired-image', 'image'),
+  f.entries = [model('google/gemini-3.1-flash-image', 'image'), model('example/unwired-image', 'image'),
     model('example/video', 'video'), model('example/chat', 'chat')];
   app = Fastify(); app.decorate('controlDb', {} as any); await app.register(aiConfigRoutes);
 });
@@ -38,12 +38,12 @@ describe('model listing uses configured generation capabilities', () => {
     const response = await app.inject('/v1/test-app/ai/models');
     expect(response.statusCode).toBe(200);
     expect(response.json().models.map((m: { id: string }) => m.id)).toEqual([
-      'google/gemini-3-pro-image', 'example/video', 'example/chat',
+      'google/gemini-3.1-flash-image', 'example/video', 'example/chat',
     ]);
   });
   it('applies modality filtering after executable model selection', async () => {
     expect((await app.inject('/v1/test-app/ai/models?modality=image')).json().models.map((m: { id: string }) => m.id))
-      .toEqual(['google/gemini-3-pro-image']);
+      .toEqual(['google/gemini-3.1-flash-image']);
   });
   it('hides media on a disabled provider while retaining other modalities', async () => {
     f.enabled = false;
