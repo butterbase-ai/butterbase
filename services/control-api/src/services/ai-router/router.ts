@@ -536,6 +536,8 @@ export function wrapStreamForSettlement(
     isCostCarrier: (json: any) => typeof json?.usage === 'object' && json.usage !== null,
     isTerminal: (data: string | null) => data !== null && data.trim() === '[DONE]',
     applyCost: (json: any, charged: number | null) => withChargedCost(json, charged),
+    // Usage-only chunk with empty choices, the shape OpenAI ends a stream with.
+    closingEvent: (json: any, charged: number) => withChargedCost({ ...json, choices: [] }, charged),
     settle,
   });
 }
@@ -642,7 +644,8 @@ export async function routeEmbedding(ctx: RouteContext, req: EmbeddingRequest): 
     status: result.status,
   }));
 
-  return { status: result.status, body: result.body };
+  // Report what we charged, never the upstream's own price.
+  return { status: result.status, body: withChargedCost(result.body, chargedCredits) };
 }
 
 /**

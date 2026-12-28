@@ -105,6 +105,24 @@ describe('wrapStreamForSettlement — customer-facing cost', () => {
     expect(events[2]).toBe('[DONE]');
   });
 
+  it('keeps text in order when usage arrives before the last content chunk', async () => {
+    const upstream = makeStream([
+      'data: {"id":"c1","choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":5,"completion_tokens":1,"cost":0.1}}\n\n',
+      'data: {"id":"c1","choices":[{"delta":{"content":"b"}}]}\n\n',
+      'data: {"id":"c1","choices":[{"delta":{"content":"c"},"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ]);
+    const out = await readAll(wrapStreamForSettlement(upstream, async () => 0.12));
+    const raw = dataEvents(out);
+    expect(raw.at(-1)).toBe('[DONE]');
+    const events = raw.slice(0, -1).map(e => JSON.parse(e));
+    expect(events.map(e => e.choices[0]?.delta.content ?? '').join('')).toBe('abc');
+    // The early usage chunk goes out in place without upstream's cost; the
+    // charge follows on a usage-only chunk, the shape OpenAI ends streams with.
+    expect(events[0].usage).toEqual({ prompt_tokens: 5, completion_tokens: 1 });
+    expect(events.at(-1)).toEqual({ id: 'c1', choices: [], usage: { prompt_tokens: 5, completion_tokens: 1, cost: 0.12 } });
+  });
+
   it('reassembles events split across reads and CRLF line endings', async () => {
     const upstream = makeStream([
       'data: {"choices":[{"delta":{"content":"x"}}]}\r\n\r\ndata: {"usage":{"prompt_',
@@ -152,6 +170,7 @@ describe('rewriteSseCost — Anthropic native stream', () => {
       isCostCarrier: (j: any) => j?.type === 'message_delta' && !!j.usage,
       isTerminal: (_d, j: any) => j?.type === 'message_stop',
       applyCost: (j: any, c) => ({ ...j, usage: chargedUsage(j.usage, c) }),
+      closingEvent: (j: any, c) => ({ ...j, usage: chargedUsage(j.usage, c) }),
       settle: async () => { order.push('settle'); return 0.002; },
     }));
     const events = out.split('\n\n').filter(Boolean);

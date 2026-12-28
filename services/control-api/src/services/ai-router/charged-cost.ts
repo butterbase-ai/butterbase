@@ -78,6 +78,13 @@ export interface SseCostRewriteOptions {
   isTerminal: (data: string | null, json: any) => boolean;
   /** Return the event's JSON with the given cost applied (null = strip upstream cost only). */
   applyCost: (json: any, chargedUsd: number | null) => any;
+  /**
+   * Build a closing usage event from the last cost carrier, for streams where
+   * more events followed it and it was therefore already sent on, in order.
+   */
+  closingEvent: (json: any, chargedUsd: number) => any;
+  /** Remove upstream cost from an event that is not a carrier but nests a usage object (default: unchanged). */
+  stripCost?: (json: any) => any;
   /** Settle the call once upstream has finished; resolves to the credits charged, or null if unknown. */
   settle: () => Promise<number | null>;
 }
@@ -85,11 +92,13 @@ export interface SseCostRewriteOptions {
 /**
  * Re-emit an SSE stream so its final usage event carries our charged cost.
  *
- * Events pass straight through except: the most recent cost-carrying event is
- * held back (any earlier one is released with upstream cost stripped), and the
- * terminal marker plus anything after it is held. When upstream ends we settle,
- * then release the held usage event with `cost` = charged, then the terminal
- * events. The client therefore sees end-of-stream only after billing, which adds
+ * Events keep their order and pass straight through except: a cost-carrying
+ * event is held until the next event shows whether it was the last one, and the
+ * terminal marker plus anything after it is held. If another event does follow
+ * a held carrier, the carrier goes out first, in place, with upstream cost
+ * stripped. When upstream ends we settle, then send `cost` = charged on the held
+ * carrier (or on a closing usage event if the last carrier already went out),
+ * then the terminal events. The client therefore sees end-of-stream only after billing, which adds
  * the settle latency (bounded by the cost lookup's own timeout) to the tail.
  * On an upstream error the stream errors as before and the call is still settled.
  */
@@ -101,6 +110,7 @@ export function rewriteSseCost(
   const encoder = new TextEncoder();
   let buffer = '';
   let heldCarrier: SseEvent | null = null;
+  let releasedCarrier: SseEvent | null = null;
   const heldTail: SseEvent[] = [];
 
   return new ReadableStream<Uint8Array>({
@@ -113,12 +123,17 @@ export function rewriteSseCost(
           try { opts.observe?.(ev.json); } catch { /* accounting must not break the stream */ }
         }
         if (heldTail.length > 0 || opts.isTerminal(ev.data, ev.json)) { heldTail.push(ev); return; }
-        if (ev.json !== null && opts.isCostCarrier(ev.json)) {
-          if (heldCarrier) emit(serializeEvent(heldCarrier, opts.applyCost(heldCarrier.json, null)));
-          heldCarrier = ev;
-          return;
+        // Comments and other non-JSON events (keep-alives) carry no content, so
+        // they don't force a held carrier out.
+        if (ev.json === null) { emit(ev.raw + '\n\n'); return; }
+        if (heldCarrier) {
+          emit(serializeEvent(heldCarrier, opts.applyCost(heldCarrier.json, null)));
+          releasedCarrier = heldCarrier;
+          heldCarrier = null;
         }
-        emit(ev.raw + '\n\n');
+        if (opts.isCostCarrier(ev.json)) { heldCarrier = ev; return; }
+        const stripped = opts.stripCost ? opts.stripCost(ev.json) : ev.json;
+        emit(stripped === ev.json ? ev.raw + '\n\n' : serializeEvent(ev, stripped));
       };
       const drain = (final: boolean) => {
         buffer = buffer.replace(/\r\n/g, '\n');
@@ -148,7 +163,11 @@ export function rewriteSseCost(
 
       let charged: number | null = null;
       try { charged = await opts.settle(); } catch { charged = null; }
-      if (heldCarrier) emit(serializeEvent(heldCarrier, opts.applyCost(heldCarrier.json, charged)));
+      // Assigned inside `handle`, which TypeScript's narrowing can't see.
+      const last = heldCarrier as SseEvent | null;
+      const released = releasedCarrier as SseEvent | null;
+      if (last) emit(serializeEvent(last, opts.applyCost(last.json, charged)));
+      else if (released && charged !== null) emit(serializeEvent(released, opts.closingEvent(released.json, charged)));
       for (const ev of heldTail) emit(ev.raw + '\n\n');
       controller.close();
     },

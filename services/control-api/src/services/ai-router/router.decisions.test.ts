@@ -139,6 +139,21 @@ describe('decision models on chat and embedding routes', () => {
   });
 });
 
+describe('routeEmbedding customer-facing cost', () => {
+  it('reports the charged cost, never the upstream cost', async () => {
+    const embedding = vi.fn(async () => ({
+      status: 200,
+      body: { object: 'list', data: [], usage: { prompt_tokens: 8, total_tokens: 8, cost: 0.001, cost_details: { upstream_inference_cost: 0.001 } } },
+      usage: { promptTokens: 8, completionTokens: 0, totalCost: 0.001 },
+      providerCostUsd: 0.001,
+    }));
+    const r = await routeEmbedding(ctx(decisionsEntry('chat'), { embedding }), { model: 'm', input: 'hi' } as any);
+    const charged = applyMarkup(0.001, 20);
+    expect(settleAfterCall).toHaveBeenCalledWith(expect.anything(), expect.anything(), charged);
+    expect((r.body as any).usage).toEqual({ prompt_tokens: 8, total_tokens: 8, cost: charged });
+  });
+});
+
 describe('routeDecision billing step 3 and edge paths', () => {
   const estimateCharged = () => {
     const tokens = estimatePromptTokens([{ role: 'user', content: JSON.stringify({ state: REQ.state ?? null, questions: REQ.questions }) }], 'm');

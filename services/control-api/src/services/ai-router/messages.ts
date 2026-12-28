@@ -139,6 +139,12 @@ function wrapNativeAnthropicStreamForSettlement(
     isCostCarrier: (json: any) => json?.type === 'message_delta' && typeof json.usage === 'object' && json.usage !== null,
     isTerminal: (_data, json: any) => json?.type === 'message_stop',
     applyCost: (json: any, charged: number | null) => ({ ...json, usage: chargedUsage(json.usage, charged) }),
+    // message_delta may repeat and its usage is cumulative, so sending the last one again is safe.
+    closingEvent: (json: any, charged: number) => ({ ...json, usage: chargedUsage(json.usage, charged) }),
+    // message_start nests a usage object too; upstream cost must not leak there either.
+    stripCost: (json: any) => (json?.type === 'message_start' && json.message?.usage
+      ? { ...json, message: { ...json.message, usage: chargedUsage(json.message.usage, null) } }
+      : json),
     settle,
   });
 }
