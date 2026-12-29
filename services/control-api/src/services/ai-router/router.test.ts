@@ -361,62 +361,6 @@ describe('settlement-fallback cost is cache-aware (Task 13)', () => {
   });
 });
 
-describe('list-priced chat calls', () => {
-  // 1M tokens: 400k input at $2 + 600k cached at $0.20 = $0.92 at list, $0.736 at 20% off.
-  const usage = { prompt_tokens: 1_000_000, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 600_000 } };
-  const listPrice = {
-    rates: { input: 2, cacheRead: 0.2, cacheWrite5m: 2, cacheWrite1h: 2, output: 10 }, longPrompt: null,
-  };
-
-  async function run(costUsd: number, streaming: boolean) {
-    const { writeAiUsageRow } = await import('./usage-log.js');
-    const { settleAfterCall } = await import('./billing-gate.js');
-    vi.mocked(writeAiUsageRow).mockClear();
-    vi.mocked(settleAfterCall).mockClear();
-    const adapter = {
-      toUpstreamId: () => 'm',
-      chatCompletion: vi.fn(async () => (streaming
-        ? {
-            status: 200, usage: null, providerCostUsd: null,
-            stream: new ReadableStream<Uint8Array>({
-              start(c) {
-                c.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ usage: { ...usage, cost: costUsd } })}\n\ndata: [DONE]\n\n`));
-                c.close();
-              },
-            }),
-          }
-        : {
-            status: 200, body: { id: 'r', choices: [], usage }, providerCostUsd: costUsd,
-            usage: { promptTokens: 1_000_000, completionTokens: 0, totalCost: costUsd, cache_read_input_tokens: 600_000 },
-          })),
-    };
-    const result = await routeChatCompletion({
-      platformPool: makePoolStub(), runtimePool: makePoolStub(),
-      redis: makeRedis(entry('openrouter'), [{ name: 'openrouter', enabled: true }]),
-      adapters: new Map([['openrouter', adapter]]), appId: 'a', userId: 'u', region: 'r',
-      markupPct: 10, markupSource: 'special', listPrice, discountPct: 20,
-    } as any, { model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: streaming });
-    if (streaming) await new Response((result as any).stream).text();
-    await vi.waitFor(() => expect(writeAiUsageRow).toHaveBeenCalled());
-    const row = vi.mocked(writeAiUsageRow).mock.calls[0][1];
-    expect(vi.mocked(settleAfterCall).mock.calls[0][2]).toBeCloseTo(row.chargedCreditsUsd, 9);
-    return row;
-  }
-
-  it.each([[false], [true]])('charges the discount off list (streaming: %s)', async (streaming) => {
-    const row = await run(0.5, streaming);
-    expect(row).toMatchObject({ providerCostUsd: 0.5, costSource: 'upstream', markupPct: null, markupSource: 'list' });
-    expect(row.listCostUsd).toBeCloseTo(0.92, 9);
-    expect(row.chargedCreditsUsd).toBeCloseTo(0.736, 9);
-  });
-
-  it.each([[false], [true]])('charges cost plus markup when that is higher (streaming: %s)', async (streaming) => {
-    const row = await run(0.9, streaming);
-    expect(row).toMatchObject({ providerCostUsd: 0.9, markupPct: 10, markupSource: 'list_floor' });
-    expect(row.chargedCreditsUsd).toBeCloseTo(0.99, 9);
-  });
-});
-
 // ---------------------------------------------------------------------------
 // Helper: build a CatalogEntry for a video model
 // ---------------------------------------------------------------------------
@@ -1373,7 +1317,7 @@ describe('wrapStreamForSettlement', () => {
     // Drain the wrapped stream to trigger the onComplete callback.
     const reader = wrapped.getReader();
     while (!(await reader.read()).done) { /* drain */ }
-    expect(captured).toMatchObject({ promptTokens: 10, completionTokens: 1299, cost: 0.0387255, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
+    expect(captured).toEqual({ promptTokens: 10, completionTokens: 1299, cost: 0.0387255, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
   });
 
   it('still reads legacy total_cost when cost is absent', async () => {

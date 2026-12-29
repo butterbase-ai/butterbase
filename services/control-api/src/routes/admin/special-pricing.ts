@@ -1,33 +1,19 @@
-// Admin CRUD for special pricing: groups and their rates, model makers' list prices,
-// and which group each org is in. How a rate is chosen is
-// documented in services/ai-router/special-pricing.ts.
+// Admin CRUD for special-pricing groups and which group each org is in. How a markup
+// is chosen is documented in services/ai-router/special-pricing.ts.
 // Model ids are canonical Redis catalog ids (vendor/model). They contain '/', so they
 // travel in the body or query string, never as a path param.
 import type { FastifyPluginAsync } from 'fastify';
 import { requireAdmin } from '../../lib/admin-guard.js';
+import { readCatalogEntry } from '../../services/ai-router/catalog.js';
+import { getRedisClient } from '../../services/redis.js';
 import { fanOutQuery } from '../../services/region-resolver.js';
 
-function isValidPct(v: unknown, max = 200): v is number {
-  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= max;
-}
-
-/** A group's default rates and their upper bounds. A field name is also its column name. */
-const GROUP_PCTS = { default_discount_pct: 100, default_markup_pct: 200 } as const;
-
-/** The known percentage fields present in `body`, or null if any is invalid. Null values clear. */
-function readPcts(body: Record<string, unknown>, fields: Record<string, number>): Array<[string, number | null]> | null {
-  const present = Object.entries(fields).filter(([name]) => body[name] !== undefined);
-  if (present.some(([name, max]) => body[name] !== null && !isValidPct(body[name], max))) return null;
-  return present.map(([name]) => [name, body[name] as number | null]);
+function isValidPct(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 200;
 }
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const GROUP_COLUMNS = `id, name, is_default, default_discount_pct::float8 AS default_discount_pct,
-  default_markup_pct::float8 AS default_markup_pct`;
-
-const BASE_RATES = ['input', 'cache_read', 'cache_write_5m', 'cache_write_1h', 'output'];
-const LONG_FIELDS = ['long_prompt_threshold', ...BASE_RATES.map((r) => `long_${r}`)];
-const isPositive = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v > 0;
+const GROUP_COLUMNS = 'id, name, is_default, default_markup_pct::float8 AS default_markup_pct';
 
 const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get('/admin/special-pricing', { config: { public: true } }, async (req, reply) => {
@@ -37,8 +23,7 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
     const [groups, rates, orgs] = await Promise.all([
       ctrl.query(`SELECT ${GROUP_COLUMNS} FROM special_pricing_groups ORDER BY is_default DESC, lower(name)`),
       ctrl.query(
-        `SELECT group_id, canonical_model_id, discount_pct::float8 AS discount_pct,
-                markup_pct::float8 AS markup_pct, updated_by, updated_at
+        `SELECT group_id, canonical_model_id, markup_pct::float8 AS markup_pct, updated_by, updated_at
            FROM special_pricing_group_rates ORDER BY canonical_model_id`,
       ),
       // Orgs with special pricing off are listed too when assigned: they keep the
@@ -81,23 +66,22 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
     return { group: res.rows[0] };
   });
 
-  // Default rates. Omitted fields keep their value; null clears one.
+  // The markup for models the group does not list. null clears it.
   fastify.patch('/admin/special-pricing/groups/:groupId', { config: { public: true } }, async (req, reply) => {
     const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
     if (!user) return;
     const ctrl = (fastify as any).controlDb;
     const { groupId } = req.params as { groupId: string };
-    const changes = readPcts((req.body ?? {}) as Record<string, unknown>, GROUP_PCTS);
-    if (!changes || changes.length === 0) {
-      reply.code(400).send({ error: 'invalid_pct' });
+    const { default_markup_pct } = (req.body ?? {}) as { default_markup_pct?: unknown };
+    if (default_markup_pct !== null && !isValidPct(default_markup_pct)) {
+      reply.code(400).send({ error: 'invalid_markup_pct' });
       return;
     }
     const res = UUID.test(groupId)
       ? await ctrl.query(
-          `UPDATE special_pricing_groups
-              SET ${changes.map(([col], i) => `${col} = $${i + 3}`).join(', ')}, updated_by = $2, updated_at = now()
+          `UPDATE special_pricing_groups SET default_markup_pct = $2, updated_by = $3, updated_at = now()
             WHERE id = $1 RETURNING ${GROUP_COLUMNS}`,
-          [groupId, user.id, ...changes.map(([, value]) => value)],
+          [groupId, default_markup_pct, user.id],
         )
       : { rows: [] };
     if (res.rows.length === 0) {
@@ -128,38 +112,31 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
     reply.code(204).send();
   });
 
-  // A group's rate for one model: a discount off list, a markup on cost, or both.
-  // Replaces both, so an omitted one is cleared.
   fastify.put('/admin/special-pricing/groups/:groupId/rates', { config: { public: true } }, async (req, reply) => {
     const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
     if (!user) return;
     const ctrl = (fastify as any).controlDb;
     const { groupId } = req.params as { groupId: string };
-    const { canonical_model_id, discount_pct, markup_pct } = (req.body ?? {}) as {
-      canonical_model_id?: string; discount_pct?: number | null; markup_pct?: number | null;
+    const { canonical_model_id, markup_pct } = (req.body ?? {}) as {
+      canonical_model_id?: string; markup_pct?: number;
     };
     if (!canonical_model_id || typeof canonical_model_id !== 'string') {
       reply.code(400).send({ error: 'canonical_model_id_required' });
       return;
     }
-    const valid = (discount_pct != null || markup_pct != null)
-      && (discount_pct == null || isValidPct(discount_pct, 100))
-      && (markup_pct == null || isValidPct(markup_pct));
-    if (!valid) {
-      reply.code(400).send({ error: 'invalid_pct' });
+    if (!isValidPct(markup_pct)) {
+      reply.code(400).send({ error: 'invalid_markup_pct' });
       return;
     }
     // Selecting from the groups makes an unknown group a 404, not an FK error.
     const res = UUID.test(groupId)
       ? await ctrl.query(
-          `INSERT INTO special_pricing_group_rates (group_id, canonical_model_id, discount_pct, markup_pct, updated_by)
-           SELECT id, $2, $3::numeric, $4::numeric, $5::uuid FROM special_pricing_groups WHERE id = $1
+          `INSERT INTO special_pricing_group_rates (group_id, canonical_model_id, markup_pct, updated_by)
+           SELECT id, $2, $3::numeric, $4::uuid FROM special_pricing_groups WHERE id = $1
            ON CONFLICT (group_id, canonical_model_id)
-           DO UPDATE SET discount_pct = EXCLUDED.discount_pct, markup_pct = EXCLUDED.markup_pct,
-                         updated_by = EXCLUDED.updated_by, updated_at = now()
-           RETURNING canonical_model_id, discount_pct::float8 AS discount_pct,
-                     markup_pct::float8 AS markup_pct, updated_by, updated_at`,
-          [groupId, canonical_model_id, discount_pct ?? null, markup_pct ?? null, user.id],
+           DO UPDATE SET markup_pct = EXCLUDED.markup_pct, updated_by = EXCLUDED.updated_by, updated_at = now()
+           RETURNING canonical_model_id, markup_pct::float8 AS markup_pct, updated_by, updated_at`,
+          [groupId, canonical_model_id, markup_pct, user.id],
         )
       : { rows: [] };
     if (res.rows.length === 0) {
@@ -192,94 +169,52 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
     reply.code(204).send();
   });
 
-  fastify.get('/admin/special-pricing/list-prices', { config: { public: true } }, async (req, reply) => {
+  // What providers charge us for each model compared with its OpenRouter price, which
+  // stands in for the official price. For display only: nothing here affects a charge.
+  //
+  // Uses each model's latest calls where the provider reported the real cost. Calls
+  // with cached or very long prompts are left out: those tokens have other prices, and
+  // the catalog holds only the basic input and output price.
+  fastify.get('/admin/special-pricing/model-costs', { config: { public: true } }, async (req, reply) => {
     const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
     if (!user) return;
-    const ctrl = (fastify as any).controlDb;
-    const res = await ctrl.query(
-      `SELECT canonical_model_id, ${[...BASE_RATES, ...LONG_FIELDS].map((c) => `${c}::float8 AS ${c}`).join(', ')},
-              source_url, verified_at::text AS verified_at
-         FROM model_list_prices ORDER BY canonical_model_id`,
+    const rows = await fanOutQuery<{
+      model: string; calls: number; prompt_tokens: number; completion_tokens: number; cost_usd: number;
+    }>(
+      `SELECT model, count(*)::int AS calls, sum(prompt_tokens)::float8 AS prompt_tokens,
+              sum(completion_tokens)::float8 AS completion_tokens, sum(provider_cost_usd)::float8 AS cost_usd
+         FROM (SELECT model, prompt_tokens, completion_tokens, provider_cost_usd,
+                      row_number() OVER (PARTITION BY model ORDER BY created_at DESC) AS n
+                 FROM ai_usage_logs
+                WHERE created_at > now() - interval '30 days'
+                  AND modality = 'chat' AND cost_source = 'upstream' AND provider_cost_usd > 0
+                  AND coalesce(cache_read_input_tokens, 0) = 0
+                  AND coalesce(cache_creation_input_tokens, 0) = 0
+                  AND prompt_tokens <= 100000) recent
+        WHERE n <= 200
+        GROUP BY model`,
     );
-    return { entries: res.rows };
-  });
-
-  // Saving states that the admin checked every rate against `source_url` today.
-  fastify.put('/admin/special-pricing/list-prices', { config: { public: true } }, async (req, reply) => {
-    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
-    if (!user) return;
-    const ctrl = (fastify as any).controlDb;
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    if (!body.canonical_model_id || typeof body.canonical_model_id !== 'string') {
-      reply.code(400).send({ error: 'canonical_model_id_required' });
-      return;
-    }
-    const isLong = body.long_prompt_threshold != null;
-    const complete = BASE_RATES.every((f) => isPositive(body[f]))
-      && (isLong
-        ? LONG_FIELDS.every((f) => isPositive(body[f])) && Number.isInteger(body.long_prompt_threshold)
-        : LONG_FIELDS.every((f) => body[f] == null));
-    if (!complete) {
-      reply.code(400).send({ error: 'incomplete_list_price' });
-      return;
-    }
-    if (typeof body.source_url !== 'string' || !/^https:\/\//.test(body.source_url)) {
-      reply.code(400).send({ error: 'source_url_required' });
-      return;
-    }
-    const cols = [...BASE_RATES, ...LONG_FIELDS, 'source_url'];
-    await ctrl.query(
-      `INSERT INTO model_list_prices (canonical_model_id, updated_by, verified_at, ${cols.join(', ')})
-       VALUES ($1, $2, current_date, ${cols.map((_, i) => `$${i + 3}`).join(', ')})
-       ON CONFLICT (canonical_model_id) DO UPDATE
-          SET ${['updated_by', 'verified_at', ...cols].map((c) => `${c} = EXCLUDED.${c}`).join(', ')}`,
-      [body.canonical_model_id, user.id, ...cols.map((c) => body[c] ?? null)],
-    );
-    reply.code(204).send();
-  });
-
-  fastify.delete('/admin/special-pricing/list-prices', { config: { public: true } }, async (req, reply) => {
-    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
-    if (!user) return;
-    const ctrl = (fastify as any).controlDb;
-    const { model } = req.query as { model?: string };
-    if (!model) {
-      reply.code(400).send({ error: 'model_required' });
-      return;
-    }
-    const res = await ctrl.query(`DELETE FROM model_list_prices WHERE canonical_model_id = $1`, [model]);
-    if ((res.rowCount ?? 0) === 0) {
-      reply.code(404).send({ error: 'entry_not_found' });
-      return;
-    }
-    reply.code(204).send();
-  });
-
-  // What each provider really charged us against list, over the last 30 days.
-  // Only calls where the provider reported the cost count; estimates are excluded.
-  fastify.get('/admin/special-pricing/observed-discounts', { config: { public: true } }, async (req, reply) => {
-    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
-    if (!user) return;
-    const rows = await fanOutQuery<{ router: string; model: string; calls: number; cost_usd: number; list_cost_usd: number }>(
-      `SELECT router, model, count(*)::int AS calls,
-              sum(provider_cost_usd)::float8 AS cost_usd, sum(list_cost_usd)::float8 AS list_cost_usd
-         FROM ai_usage_logs
-        WHERE created_at > now() - interval '30 days' AND cost_source = 'upstream' AND list_cost_usd > 0
-        GROUP BY router, model`,
-    );
-    const merged = new Map<string, (typeof rows)[number]>();
+    const byModel = new Map<string, (typeof rows)[number]>();
     for (const row of rows) {
-      const key = `${row.router} ${row.model}`;
-      const sum = merged.get(key);
-      if (!sum) { merged.set(key, { ...row }); continue; }
+      const sum = byModel.get(row.model);
+      if (!sum) { byModel.set(row.model, { ...row }); continue; }
       sum.calls += row.calls;
+      sum.prompt_tokens += row.prompt_tokens;
+      sum.completion_tokens += row.completion_tokens;
       sum.cost_usd += row.cost_usd;
-      sum.list_cost_usd += row.list_cost_usd;
     }
-    const entries = [...merged.values()]
-      .map((e) => ({ ...e, discount_pct: (1 - e.cost_usd / e.list_cost_usd) * 100 }))
-      .sort((a, b) => a.model.localeCompare(b.model) || a.router.localeCompare(b.router));
-    return { entries };
+    const redis = getRedisClient();
+    const entries = await Promise.all([...byModel.values()].map(async (row) => {
+      const catalog = await readCatalogEntry(redis, row.model);
+      const price = catalog?.routers.find((router) => router.name === 'openrouter');
+      const official = price
+        ? (row.prompt_tokens * price.promptPricePerMtok + row.completion_tokens * price.completionPricePerMtok) / 1_000_000
+        : 0;
+      return official > 0
+        ? [{ canonical_model_id: row.model, calls: row.calls, cost_vs_official: row.cost_usd / official }]
+        : [];
+    }));
+    return { entries: entries.flat().sort((a, b) => a.canonical_model_id.localeCompare(b.canonical_model_id)) };
   });
 
   // The org's switch and group. Omitted fields keep their value; a null group means the default one.

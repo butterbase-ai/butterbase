@@ -31,7 +31,6 @@ vi.mock('../services/app-org-resolver.js', () => ({
 }));
 vi.mock('../services/ai-router/special-pricing.js', () => ({
   resolveMarkupPct: vi.fn(async () => ({ pct: 10, source: 'default' })),
-  resolvePricing: vi.fn(async () => ({ markupPct: 10, markupSource: 'global' })),
 }));
 vi.mock('../services/ai-router/router.js', async () => {
   const actual = await vi.importActual<typeof import('../services/ai-router/router.js')>('../services/ai-router/router.js');
@@ -45,7 +44,7 @@ import { routeDecision, routeChatCompletion, routeEmbedding, RouterError } from 
 import { InsufficientCreditsError } from '../services/ai-router/billing-gate.js';
 import { authorizeAppAiCall } from '../services/ai-router/authorize-app-call.js';
 import { config } from '../config.js';
-import { resolvePricing } from '../services/ai-router/special-pricing.js';
+import { resolveMarkupPct } from '../services/ai-router/special-pricing.js';
 import { AdapterError } from '../services/ai-router/adapters/types.js';
 import type { CatalogEntry } from '../services/ai-router/catalog.js';
 
@@ -202,10 +201,10 @@ describe('GET /v1/:appId/ai/models?modality=', () => {
       { canonicalId: 'typesafe/jev-1.13', displayName: 'Jev', updatedAt: '', routers: [{ name: 'openrouter', upstreamId: 'typesafe/jev-1.13', promptPricePerMtok: 0.042, completionPricePerMtok: 0, contextLength: 32000, modality: 'decisions' }] },
       { canonicalId: 'openai/gpt-4o-mini', displayName: 'mini', updatedAt: '', routers: [{ name: 'openrouter', upstreamId: 'openai/gpt-4o-mini', promptPricePerMtok: 0.15, completionPricePerMtok: 0.6, contextLength: 128000, modality: 'chat' }] },
     ] as CatalogEntry[]);
-    (resolvePricing as unknown as ReturnType<typeof vi.fn>).mockClear();
+    (resolveMarkupPct as unknown as ReturnType<typeof vi.fn>).mockClear();
     const r = await app.inject({ method: 'GET', url: '/v1/app_1/ai/models?modality=decisions' });
     // Filter runs before pricing: only the matching model gets a markup lookup.
-    expect(resolvePricing).toHaveBeenCalledTimes(1);
+    expect(resolveMarkupPct).toHaveBeenCalledTimes(1);
     expect(r.statusCode).toBe(200);
     const models = r.json().models;
     expect(models.map((m: any) => m.id)).toEqual(['typesafe/jev-1.13']);

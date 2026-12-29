@@ -6,7 +6,7 @@ const f = vi.hoisted(() => ({ entries: [] as CatalogEntry[], enabled: true }));
 vi.mock('../services/ai-router/authorize-app-call.js', () => ({ authorizeAppAiCall: async () => ({ ok: true, ownerId: 'owner' }) }));
 vi.mock('../services/region-resolver.js', () => ({ getRuntimeDbForApp: async () => ({}), resolveAppHomeRegion: async () => 'test' }));
 vi.mock('../services/app-org-resolver.js', () => ({ resolveOrgFromApp: async () => 'org' }));
-vi.mock('../services/ai-router/special-pricing.js', () => ({ resolvePricing: async () => ({ markupPct: 10, markupSource: 'global' }) }));
+vi.mock('../services/ai-router/special-pricing.js', () => ({ resolveMarkupPct: async () => ({ pct: 10, source: 'default' }) }));
 vi.mock('../services/redis.js', () => ({ getRedisClient: () => ({
   get: async () => JSON.stringify([{ name: 'openrouter', enabled: f.enabled }]),
 }) }));

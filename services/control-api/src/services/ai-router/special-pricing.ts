@@ -1,26 +1,18 @@
 import type pg from 'pg';
 import { config } from '../../config.js';
-import type { ListPrice, PricingContext, TokenRates } from './list-pricing.js';
 
 export type MarkupSource = 'special' | 'global' | 'global_degraded';
 
 const TTL_MS = 60_000;
 
-/** A discount off list and a markup on cost. Either can be unset. */
-interface Rate {
-  discountPct: number | null;
-  markupPct: number | null;
-}
-
 interface Group {
-  defaults: Rate;
-  models: Map<string, Rate>;
+  defaultPct: number | null;
+  models: Map<string, number>;
 }
 
-interface SharedPricing {
-  groups: Map<string, Group>;
-  defaultGroup: Group | null;
-  listPrices: Map<string, ListPrice>;
+interface Groups {
+  byId: Map<string, Group>;
+  default: Group | null;
 }
 
 interface OrgPricing {
@@ -29,72 +21,40 @@ interface OrgPricing {
   groupId: string | null;
 }
 
-let sharedCache: { at: number; shared: SharedPricing } | null = null;
+let groupsCache: { at: number; groups: Groups } | null = null;
 const orgCache = new Map<string, { at: number; pricing: OrgPricing }>();
-
-/** pg returns numeric as a string; NULL and garbage both mean "not set". */
-function parseNum(raw: unknown): number | null {
-  if (raw === null || raw === undefined) return null;
-  const n = parseFloat(String(raw));
-  return Number.isFinite(n) ? n : null;
-}
 
 /** Test hook: reset module-level caches between cases. */
 export function __clearSpecialPricingCache(): void {
-  sharedCache = null;
+  groupsCache = null;
   orgCache.clear();
 }
 
-function toListPrice(row: Record<string, unknown>): ListPrice | null {
-  const rates = (prefix: string): TokenRates | null => {
-    const r = {
-      input: parseNum(row[`${prefix}input`]),
-      cacheRead: parseNum(row[`${prefix}cache_read`]),
-      cacheWrite5m: parseNum(row[`${prefix}cache_write_5m`]),
-      cacheWrite1h: parseNum(row[`${prefix}cache_write_1h`]),
-      output: parseNum(row[`${prefix}output`]),
-    };
-    return Object.values(r).some((v) => v === null) ? null : (r as TokenRates);
-  };
-  const base = rates('');
-  if (!base) return null;
-  const threshold = parseNum(row.long_prompt_threshold);
-  if (threshold === null) return { rates: base, longPrompt: null };
-  const long = rates('long_');
-  return long && { rates: base, longPrompt: { threshold, rates: long } };
+/** pg returns numeric as a string; NULL and garbage both mean "not set". */
+function parsePct(raw: unknown): number | null {
+  const pct = parseFloat(String(raw));
+  return Number.isFinite(pct) ? pct : null;
 }
 
-async function loadShared(controlDb: pg.Pool): Promise<SharedPricing> {
+async function loadGroups(controlDb: pg.Pool): Promise<Groups> {
   const now = Date.now();
-  if (sharedCache && now - sharedCache.at < TTL_MS) return sharedCache.shared;
-  const [groupRes, rateRes, listRes] = await Promise.all([
-    controlDb.query('SELECT id, is_default, default_discount_pct, default_markup_pct FROM special_pricing_groups'),
-    controlDb.query('SELECT group_id, canonical_model_id, discount_pct, markup_pct FROM special_pricing_group_rates'),
-    controlDb.query('SELECT * FROM model_list_prices'),
+  if (groupsCache && now - groupsCache.at < TTL_MS) return groupsCache.groups;
+  const [groupRes, rateRes] = await Promise.all([
+    controlDb.query('SELECT id, is_default, default_markup_pct FROM special_pricing_groups'),
+    controlDb.query('SELECT group_id, canonical_model_id, markup_pct FROM special_pricing_group_rates'),
   ]);
-  const groups = new Map<string, Group>();
-  let defaultGroup: Group | null = null;
+  const groups: Groups = { byId: new Map(), default: null };
   for (const row of groupRes.rows) {
-    const group: Group = {
-      defaults: { discountPct: parseNum(row.default_discount_pct), markupPct: parseNum(row.default_markup_pct) },
-      models: new Map(),
-    };
-    groups.set(row.id, group);
-    if (row.is_default) defaultGroup = group;
+    const group: Group = { defaultPct: parsePct(row.default_markup_pct), models: new Map() };
+    groups.byId.set(row.id, group);
+    if (row.is_default) groups.default = group;
   }
   for (const row of rateRes.rows) {
-    groups.get(row.group_id)?.models.set(row.canonical_model_id, {
-      discountPct: parseNum(row.discount_pct), markupPct: parseNum(row.markup_pct),
-    });
+    const pct = parsePct(row.markup_pct);
+    if (pct !== null) groups.byId.get(row.group_id)?.models.set(row.canonical_model_id, pct);
   }
-  const listPrices = new Map<string, ListPrice>();
-  for (const row of listRes.rows) {
-    const price = toListPrice(row);
-    if (price) listPrices.set(row.canonical_model_id, price);
-  }
-  const shared = { groups, defaultGroup, listPrices };
-  sharedCache = { at: now, shared };
-  return shared;
+  groupsCache = { at: now, groups };
+  return groups;
 }
 
 async function loadOrgPricing(controlDb: pg.Pool, orgId: string): Promise<OrgPricing> {
@@ -111,69 +71,31 @@ async function loadOrgPricing(controlDb: pg.Pool, orgId: string): Promise<OrgPri
   return pricing;
 }
 
-/** The model's list price, or null. Never throws: it is only recorded for most calls. */
-async function lookupListPrice(controlDb: pg.Pool, model: string): Promise<ListPrice | null> {
-  try {
-    return (await loadShared(controlDb)).listPrices.get(model) ?? null;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * The rates that apply to a model. Groups are tried in order: the org's own, then
- * the default group. Within a group its rate for the model beats its defaults.
+ * Effective markup for one request. An org without special_pricing pays the global
+ * AI_MARKUP_PERCENT. A special_pricing org pays the first of these that is set:
+ *   its group's rate for the model, its group's default,
+ *   the default group's rate for the model, the default group's default, global.
  *
- * The first group that says anything about the model decides whether the org gets a
- * discount. So a markup alone means no discount, even if the default group has one.
- * The markup is looked up on its own, because a discounted model still needs one: it
- * is the least the call can cost, and the price when there is no list price.
+ * Never throws: a control-DB failure degrades to the global markup so the request
+ * proceeds (source 'global_degraded', logged for ops).
  */
-function ratesFor(groups: Group[], model: string): Rate {
-  let markupPct: number | null = null;
-  let deciding: Rate | null = null;
-  for (const { defaults, models } of groups) {
-    const own = models.get(model);
-    markupPct ??= own?.markupPct ?? defaults.markupPct;
-    const hasDefault = defaults.discountPct !== null || defaults.markupPct !== null;
-    deciding ??= own ?? (hasDefault ? defaults : null);
-  }
-  return { discountPct: deciding?.discountPct ?? null, markupPct };
-}
-
-/**
- * How to price one call. Never throws: a control-DB failure degrades to the
- * global markup so the request proceeds (source 'global_degraded', logged for ops).
- *
- * Orgs without special_pricing pay the global AI_MARKUP_PERCENT.
- *
- * A special_pricing org pays its group's rates (see ratesFor). With a discount and a
- * list price, that is the discounted list price, but at least cost plus markup.
- * Otherwise it is cost plus markup. The global markup applies if no group sets one.
- */
-export async function resolvePricing(
+export async function resolveMarkupPct(
   controlDb: pg.Pool,
   organizationId: string | null,
   model: string,
-): Promise<PricingContext> {
+): Promise<{ pct: number; source: MarkupSource }> {
   const globalPct = config.aiRouter.markupPct;
-  const global: PricingContext = { markupPct: globalPct, markupSource: 'global', listPrice: null, discountPct: null };
-  if (!organizationId) return global;
+  if (!organizationId) return { pct: globalPct, source: 'global' };
   try {
     const org = await loadOrgPricing(controlDb, organizationId);
-    if (!org.special) return { ...global, listPrice: await lookupListPrice(controlDb, model) };
-
-    const shared = await loadShared(controlDb);
-    const own = org.groupId === null ? null : shared.groups.get(org.groupId);
-    const { discountPct, markupPct: markup } = ratesFor(
-      [own, shared.defaultGroup].filter((g): g is Group => g != null), model,
-    );
-    return {
-      markupPct: markup === null ? globalPct : Math.max(0, Math.min(200, markup)),
-      markupSource: markup === null ? 'global' : 'special',
-      listPrice: shared.listPrices.get(model) ?? null,
-      discountPct: discountPct === null ? null : Math.max(0, Math.min(100, discountPct)),
-    };
+    if (!org.special) return { pct: globalPct, source: 'global' };
+    const groups = await loadGroups(controlDb);
+    const own = org.groupId === null ? undefined : groups.byId.get(org.groupId);
+    const pct = own?.models.get(model) ?? own?.defaultPct
+      ?? groups.default?.models.get(model) ?? groups.default?.defaultPct;
+    if (pct == null) return { pct: globalPct, source: 'global' };
+    return { pct: Math.max(0, Math.min(200, pct)), source: 'special' };
   } catch (err) {
     console.warn(JSON.stringify({
       level: 'warn',
@@ -182,16 +104,6 @@ export async function resolvePricing(
       canonical_model: model,
       error: String(err),
     }));
-    return { ...global, markupSource: 'global_degraded' };
+    return { pct: globalPct, source: 'global_degraded' };
   }
-}
-
-/** The markup alone, for calls that have no token list price (images, video, embeddings, decisions). */
-export async function resolveMarkupPct(
-  controlDb: pg.Pool,
-  organizationId: string | null,
-  model: string,
-): Promise<{ pct: number; source: MarkupSource }> {
-  const { markupPct, markupSource } = await resolvePricing(controlDb, organizationId, model);
-  return { pct: markupPct, source: markupSource };
 }

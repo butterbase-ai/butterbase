@@ -28,7 +28,7 @@ import { routeMessages } from '../services/ai-router/messages.js';
 import { responsesRequestSchema, guardResponsesRoutingShape } from '../services/ai-router/responses-schema.js';
 import { routeResponses } from '../services/ai-router/responses.js';
 import { logAuditEvent } from '../services/audit/audit-events-service.js';
-import { resolveMarkupPct, resolvePricing } from '../services/ai-router/special-pricing.js';
+import { resolveMarkupPct } from '../services/ai-router/special-pricing.js';
 import { stripThinkingSuffix } from '../services/ai-router/reasoning.js';
 
 const GATEWAY_SCOPE = 'ai:gateway';
@@ -274,14 +274,15 @@ export async function gatewayRoutes(app: FastifyInstance) {
       };
       const runtimePool = getRuntimeDbPool(config.runtimeDb, user.region);
       const organizationId = await resolveGatewayOrg(app.controlDb, user.userId, request.auth.organizationId);
-      const pricing = await resolvePricing(app.controlDb, organizationId, body.model);
+      const { pct: markupPct, source: markupSource } = await resolveMarkupPct(app.controlDb, organizationId, body.model);
       const result = await routeChatCompletion(
         {
           platformPool: app.controlDb,
           runtimePool,
           redis: getRedisClient(),
           adapters,
-          ...pricing,
+          markupPct,
+          markupSource,
           appId: null,
           organizationId,
           userId: user.userId,
@@ -377,11 +378,11 @@ export async function gatewayRoutes(app: FastifyInstance) {
       const runtimePool = getRuntimeDbPool(config.runtimeDb, user.region);
       const organizationId = await resolveGatewayOrg(app.controlDb, user.userId, request.auth.organizationId);
       const { model: markupModel } = stripThinkingSuffix(body.model);
-      const pricing = await resolvePricing(app.controlDb, organizationId, markupModel);
+      const { pct: markupPct, source: markupSource } = await resolveMarkupPct(app.controlDb, organizationId, markupModel);
       const result = await routeMessages(
         {
           platformPool: app.controlDb, runtimePool, redis: getRedisClient(),
-          adapters, ...pricing,
+          adapters, markupPct, markupSource,
           appId: request.auth.appId ?? null, organizationId, userId: user.userId, region: user.region,
         },
         body,
@@ -486,10 +487,10 @@ export async function gatewayRoutes(app: FastifyInstance) {
       };
       const runtimePool = getRuntimeDbPool(config.runtimeDb, user.region);
       const organizationId = await resolveGatewayOrg(app.controlDb, user.userId, request.auth.organizationId);
-      const pricing = await resolvePricing(app.controlDb, organizationId, body.model);
+      const { pct: markupPct, source: markupSource } = await resolveMarkupPct(app.controlDb, organizationId, body.model);
       const result = await routeResponses(
         { platformPool: app.controlDb, runtimePool, redis: getRedisClient(),
-          adapters, ...pricing,
+          adapters, markupPct, markupSource,
           appId: request.auth.appId ?? null, organizationId, userId: user.userId, region: user.region },
         body,
       );

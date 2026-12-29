@@ -4,6 +4,9 @@ import specialPricingRoutes from './special-pricing.js';
 
 const fanOutQuery = vi.hoisted(() => vi.fn());
 vi.mock('../../services/region-resolver.js', () => ({ fanOutQuery }));
+vi.mock('../../services/redis.js', () => ({ getRedisClient: () => ({}) }));
+const readCatalogEntry = vi.hoisted(() => vi.fn());
+vi.mock('../../services/ai-router/catalog.js', () => ({ readCatalogEntry }));
 
 function makeControlDbMock(handlers: (sql: string, params: unknown[]) => { rows: any[]; rowCount?: number } | null) {
   const query = vi.fn().mockImplementation(async (sql: string, params: unknown[]) => {
@@ -72,24 +75,20 @@ describe('/admin/special-pricing', () => {
     });
 
     it.each([
-      [G1, { default_discount_pct: 15 }, 200], [G1, { default_markup_pct: null }, 200],
-      [G1, { default_discount_pct: 101 }, 400], [G1, { default_markup_pct: '5' }, 400], [G1, {}, 400],
-      ['not-a-uuid', { default_markup_pct: 5 }, 404],
-    ])('PATCH %s %j returns %i', async (id, payload, status) => {
-      let sql = '';
+      [G1, 15, 200], [G1, 0, 200], [G1, null, 200], [G1, 201, 400], [G1, '5', 400], [G1, undefined, 400],
+      ['not-a-uuid', 5, 404],
+    ])('PATCH %s default markup %j returns %i', async (id, default_markup_pct, status) => {
       let params: unknown[] = [];
       const db = makeControlDbMock((q, p) => {
         if (!q.includes('UPDATE special_pricing_groups')) return null;
-        sql = q; params = p;
+        params = p;
         return { rows: [{ id }] };
       });
-      const r = await (await makeApp(db)).inject({ method: 'PATCH', url: `${URL}/${id}`, headers: AUTH, payload });
+      const r = await (await makeApp(db)).inject({
+        method: 'PATCH', url: `${URL}/${id}`, headers: AUTH, payload: { default_markup_pct },
+      });
       expect(r.statusCode).toBe(status);
-      if (status === 200) {
-        const [[name, value]] = Object.entries(payload);
-        expect(params).toEqual([G1, 'admin-uid', value]);
-        expect(sql).toMatch(new RegExp(`SET ${name} = \\$3, updated_by`)); // the other default is untouched
-      }
+      if (status === 200) expect(params).toEqual([G1, default_markup_pct, 'admin-uid']);
     });
 
     it.each([
@@ -102,9 +101,7 @@ describe('/admin/special-pricing', () => {
       expect(r.statusCode).toBe(status);
     });
 
-    it.each([
-      [{ markup_pct: 0 }, null, 0], [{ discount_pct: 25 }, 25, null], [{ discount_pct: 10, markup_pct: 5 }, 10, 5],
-    ])('PUT rate %j saves it for that group', async (rate, discount, markup) => {
+    it('PUT rate saves it for that group', async () => {
       let saved: unknown[] = [];
       const db = makeControlDbMock((sql, params) => {
         if (!sql.includes('INSERT INTO special_pricing_group_rates')) return null;
@@ -112,17 +109,15 @@ describe('/admin/special-pricing', () => {
         return { rows: [{ canonical_model_id: params[1] }] };
       });
       const r = await (await makeApp(db)).inject({
-        method: 'PUT', url: `${URL}/${G1}/rates`, headers: AUTH, payload: { canonical_model_id: 'a/b', ...rate },
+        method: 'PUT', url: `${URL}/${G1}/rates`, headers: AUTH, payload: { canonical_model_id: 'a/b', markup_pct: 0 },
       });
       expect(r.statusCode).toBe(200);
-      expect(saved).toEqual([G1, 'a/b', discount, markup, 'admin-uid']);
+      expect(saved).toEqual([G1, 'a/b', 0, 'admin-uid']);
     });
 
     it.each([
       [{ markup_pct: 10 }, 400], [{ canonical_model_id: 'a/b', markup_pct: 201 }, 400],
       [{ canonical_model_id: 'a/b', markup_pct: null }, 400],
-      [{ canonical_model_id: 'a/b', discount_pct: 101 }, 400],
-      [{ canonical_model_id: 'a/b', discount_pct: 10, markup_pct: 201 }, 400],
       [{ canonical_model_id: 'a/b', markup_pct: 10 }, 404], // mock returns no group row
     ])('PUT rate %j returns %i', async (payload, status) => {
       const app = await makeApp(makeControlDbMock(() => null));
@@ -141,44 +136,24 @@ describe('/admin/special-pricing', () => {
     });
   });
 
-  describe('list prices', () => {
-    const FLAT = {
-      canonical_model_id: 'a/b', input: 1, cache_read: 0.1, cache_write_5m: 1.25, cache_write_1h: 2, output: 5,
-      source_url: 'https://example.com/pricing',
-    };
-    const LONG = {
-      long_prompt_threshold: 200000, long_input: 2, long_cache_read: 0.2, long_cache_write_5m: 2.5,
-      long_cache_write_1h: 4, long_output: 7.5,
-    };
-    it.each([
-      ['flat', FLAT, 204, undefined],
-      ['tiered', { ...FLAT, ...LONG }, 204, undefined],
-      ['no cached rate', { ...FLAT, cache_read: null }, 400, 'incomplete_list_price'],
-      ['zero cached rate', { ...FLAT, cache_read: 0 }, 400, 'incomplete_list_price'],
-      ['partial long rates', { ...FLAT, ...LONG, long_output: null }, 400, 'incomplete_list_price'],
-      ['long rate without threshold', { ...FLAT, long_input: 2 }, 400, 'incomplete_list_price'],
-      ['no source', { ...FLAT, source_url: '' }, 400, 'source_url_required'],
-    ])('PUT %s', async (_name, payload, status, error) => {
-      const db = makeControlDbMock(() => null);
-      const app = await makeApp(db);
-      const r = await app.inject({ method: 'PUT', url: '/admin/special-pricing/list-prices', headers: AUTH, payload });
-      expect(r.statusCode).toBe(status);
-      if (error) expect(r.json().error).toBe(error);
-    });
-  });
-
-  it('observed discounts merge regions by summing before dividing', async () => {
+  it('model costs compare summed cost with the OpenRouter price, leaving out unknown models', async () => {
+    const row = { calls: 1, prompt_tokens: 1_000_000, completion_tokens: 0 };
     fanOutQuery.mockResolvedValue([
-      { router: 'p1', model: 'a/b', calls: 1, cost_usd: 1, list_cost_usd: 1 },
-      { router: 'p1', model: 'a/b', calls: 3, cost_usd: 5, list_cost_usd: 9 },
-      { router: 'p2', model: 'a/b', calls: 1, cost_usd: 2, list_cost_usd: 2 },
+      { ...row, model: 'a/b', cost_usd: 1.6 },
+      { model: 'a/b', calls: 3, prompt_tokens: 0, completion_tokens: 1_000_000, cost_usd: 6.8 }, // another region
+      { ...row, model: 'a/unlisted', cost_usd: 1 },
+      { ...row, model: 'a/unpriced', cost_usd: 1 },
     ]);
+    readCatalogEntry.mockImplementation(async (_redis: unknown, model: string) => ({
+      'a/b': { routers: [
+        { name: 'provider-secondary', promptPricePerMtok: 99, completionPricePerMtok: 99 },
+        { name: 'openrouter', promptPricePerMtok: 2, completionPricePerMtok: 10 },
+      ] },
+      'a/unpriced': { routers: [{ name: 'openrouter', promptPricePerMtok: 0, completionPricePerMtok: 0 }] },
+    } as Record<string, unknown>)[model] ?? null);
     const app = await makeApp(makeControlDbMock(() => null));
-    const r = await app.inject({ method: 'GET', url: '/admin/special-pricing/observed-discounts', headers: AUTH });
-    expect(r.json().entries).toEqual([
-      { router: 'p1', model: 'a/b', calls: 4, cost_usd: 6, list_cost_usd: 10, discount_pct: 40 },
-      { router: 'p2', model: 'a/b', calls: 1, cost_usd: 2, list_cost_usd: 2, discount_pct: 0 },
-    ]);
+    const r = await app.inject({ method: 'GET', url: '/admin/special-pricing/model-costs', headers: AUTH });
+    expect(r.json().entries).toEqual([{ canonical_model_id: 'a/b', calls: 4, cost_vs_official: 8.4 / 12 }]);
   });
 
   describe('PATCH org', () => {

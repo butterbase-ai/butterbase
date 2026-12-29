@@ -17,7 +17,6 @@ import { config } from '../../config.js';
 import { estimatePromptTokens } from './tokenizer.js';
 import { applyMarkup } from './markup.js';
 import type { MarkupSource } from './special-pricing.js';
-import { chatTokens, priceCall, reserveForCall, type ListPrice, type PricingContext } from './list-pricing.js';
 import { acquireForEstimatedCost, acquireNominal, settleAfterCall, leaseTtlSeconds, InsufficientCreditsError } from './billing-gate.js';
 import { promoFundedRouter, recordPromoSpend } from './promo-coverage-registry.js';
 import { writeAiUsageRow } from './usage-log.js';
@@ -162,9 +161,6 @@ export interface RouteContext {
   adapters: Map<RouterName, RouterAdapter>;
   markupPct: number;
   markupSource: MarkupSource;
-  /** Set by resolvePricing for token-priced calls; see list-pricing.ts. */
-  listPrice?: ListPrice | null;
-  discountPct?: PricingContext['discountPct'];
   appId: string | null;
   organizationId: string;
   userId: string;
@@ -222,7 +218,7 @@ export async function routeChatCompletion(ctx: RouteContext, req: ChatCompletion
   const promptTokens = estimatePromptTokens(req.messages as any, canonicalId);
   const maxTokens = req.max_tokens ?? 4096;
   const worstUsd = estimateWorstCaseUsd(ranked[0], promptTokens, maxTokens);
-  const reservedUsd = reserveForCall(ctx, worstUsd, promptTokens, maxTokens);
+  const reservedUsd = worstUsd * (1 + ctx.markupPct / 100);
 
   // A promo-covered call is paid for by a provider coupon, not the caller's
   // credits. Skip the lease entirely rather than leasing and refunding: a lease
@@ -395,8 +391,7 @@ export async function routeChatCompletion(ctx: RouteContext, req: ChatCompletion
     const wrapped = wrapStreamForSettlement(result.stream, async (usage, providerCost) => {
       const cost = providerCost ?? estimateWorstCaseUsd(ranked[0], usage.promptTokens, usage.completionTokens, usage.cacheReadInputTokens ?? 0, usage.cacheCreationInputTokens ?? 0);
       const costSource = classifyCostSource(providerCost, ranked[0]);
-      const charge = priceCall(ctx, cost, chatTokens(usage.raw, canonicalId));
-      const chargedCredits = charge.usd;
+      const chargedCredits = applyMarkup(cost, ctx.markupPct);
       await settleCall(chargedCredits, cost);
       maybeTriggerAutoRefill(
         { pool: ctx.platformPool, redis: ctx.redis },
@@ -409,7 +404,7 @@ export async function routeChatCompletion(ctx: RouteContext, req: ChatCompletion
         promptTokens: usage.promptTokens, completionTokens: usage.completionTokens,
         totalTokens: usage.promptTokens + usage.completionTokens,
         providerCostUsd: cost, chargedCreditsUsd: covered ? 0 : chargedCredits,
-        markupPct: charge.markupPct, markupSource: charge.source, listCostUsd: charge.listCostUsd, costSource, fallbackChain, leaseId: lease?.leaseId ?? null,
+        markupPct: ctx.markupPct, markupSource: ctx.markupSource, costSource, fallbackChain, leaseId: lease?.leaseId ?? null,
         keyType: 'platform', chargedToUser: !covered,
         cacheReadInputTokens: usage.cacheReadInputTokens ?? 0,
         cacheCreationInputTokens: usage.cacheCreationInputTokens ?? 0,
@@ -426,9 +421,8 @@ export async function routeChatCompletion(ctx: RouteContext, req: ChatCompletion
         provider_cost_usd: cost,
         charged_credits_usd: covered ? 0 : chargedCredits,
         promo_covered: covered,
-        markup_pct: charge.markupPct,
-        markup_source: charge.source,
-        list_cost_usd: charge.listCostUsd,
+        markup_pct: ctx.markupPct,
+        markup_source: ctx.markupSource,
         latency_ms: t1 - t0,
         status: result.status,
       }));
@@ -441,8 +435,7 @@ export async function routeChatCompletion(ctx: RouteContext, req: ChatCompletion
   const providerCost = result.providerCostUsd
     ?? estimateWorstCaseUsd(ranked[0], usage.promptTokens, usage.completionTokens, usage.cache_read_input_tokens ?? 0, usage.cache_creation_input_tokens ?? 0);
   const costSource = classifyCostSource(result.providerCostUsd, ranked[0]);
-  const charge = priceCall(ctx, providerCost, chatTokens((result.body as { usage?: unknown } | undefined)?.usage, canonicalId));
-  const chargedCredits = charge.usd;
+  const chargedCredits = applyMarkup(providerCost, ctx.markupPct);
 
   await settleCall(chargedCredits, providerCost);
   maybeTriggerAutoRefill(
@@ -456,7 +449,7 @@ export async function routeChatCompletion(ctx: RouteContext, req: ChatCompletion
     promptTokens: usage.promptTokens, completionTokens: usage.completionTokens,
     totalTokens: usage.promptTokens + usage.completionTokens,
     providerCostUsd: providerCost, chargedCreditsUsd: covered ? 0 : chargedCredits,
-    markupPct: charge.markupPct, markupSource: charge.source, listCostUsd: charge.listCostUsd, costSource, fallbackChain, leaseId: lease?.leaseId ?? null,
+    markupPct: ctx.markupPct, markupSource: ctx.markupSource, costSource, fallbackChain, leaseId: lease?.leaseId ?? null,
     keyType: 'platform', chargedToUser: !covered,
     cacheReadInputTokens: usage.cache_read_input_tokens ?? 0,
     cacheCreationInputTokens: usage.cache_creation_input_tokens ?? 0,
@@ -473,9 +466,8 @@ export async function routeChatCompletion(ctx: RouteContext, req: ChatCompletion
     provider_cost_usd: providerCost,
     charged_credits_usd: covered ? 0 : chargedCredits,
     promo_covered: covered,
-    markup_pct: charge.markupPct,
-    markup_source: charge.source,
-    list_cost_usd: charge.listCostUsd,
+    markup_pct: ctx.markupPct,
+    markup_source: ctx.markupSource,
     latency_ms: t1 - t0,
     status: result.status,
   }));
@@ -488,8 +480,6 @@ interface StreamUsage {
   completionTokens: number;
   cacheReadInputTokens?: number;
   cacheCreationInputTokens?: number;
-  /** The upstream usage object the counts came from. */
-  raw?: unknown;
 }
 
 export function wrapStreamForSettlement(
@@ -500,7 +490,6 @@ export function wrapStreamForSettlement(
   const decoder = new TextDecoder();
   let promptTokens = 0, completionTokens = 0, providerCost: number | null = null;
   let cacheReadInputTokens = 0, cacheCreationInputTokens = 0;
-  let rawUsage: unknown = null;
   let lineBuffer = '';
 
   const settle = async () => {
@@ -508,7 +497,7 @@ export function wrapStreamForSettlement(
     if (providerCost === null && costFetcher) {
       try { providerCost = await costFetcher(); } catch (e) { console.error('[router] costFetcher:', e); }
     }
-    try { await onComplete({ promptTokens, completionTokens, cacheReadInputTokens, cacheCreationInputTokens, raw: rawUsage }, providerCost); }
+    try { await onComplete({ promptTokens, completionTokens, cacheReadInputTokens, cacheCreationInputTokens }, providerCost); }
     catch (e) { console.error('[router] stream settle:', e); }
   };
 
@@ -541,8 +530,6 @@ export function wrapStreamForSettlement(
                   ? cacheWrite5m + cacheWrite1h
                   : (details?.cache_write_tokens ?? 0);
                 const rawPromptTokens = u.prompt_tokens ?? 0;
-                // Some upstreams end with a usage event that zeroes the prompt; keep the real one.
-                if (rawPromptTokens > 0 || rawUsage === null) rawUsage = u;
                 if (rawPromptTokens > 0) {
                   promptTokens = hasImaRouterFields ? rawPromptTokens + cacheRead : rawPromptTokens;
                 }

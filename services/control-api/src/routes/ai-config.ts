@@ -12,8 +12,8 @@ import { requireUserId } from '../utils/require-auth.js';
 import { authorizeAppAiCall } from '../services/ai-router/authorize-app-call.js';
 import { logFromRequest } from '../services/audit/with-audit.js';
 import { config } from '../config.js';
-import { resolveMarkupPct, resolvePricing } from '../services/ai-router/special-pricing.js';
-import { pricePerMtok } from '../services/ai-router/list-pricing.js';
+import { resolveMarkupPct } from '../services/ai-router/special-pricing.js';
+import { applyMarkup } from '../services/ai-router/markup.js';
 import {
   chatCompletionRequestSchema,
   embeddingRequestSchema,
@@ -303,7 +303,7 @@ export async function aiConfigRoutes(app: FastifyInstance) {
         }
 
 
-        const pricing = await resolvePricing(app.controlDb, organizationId, modelResolved);
+        const { pct: markupPct, source: markupSource } = await resolveMarkupPct(app.controlDb, organizationId, modelResolved);
 
         const result = await routeChatCompletion(
           {
@@ -311,7 +311,8 @@ export async function aiConfigRoutes(app: FastifyInstance) {
             runtimePool,
             redis: getRedisClient(),
             adapters,
-            ...pricing,
+            markupPct,
+            markupSource,
             appId, organizationId, userId: ownerId, region,
           },
           { ...body, model: modelResolved }
@@ -593,16 +594,16 @@ export async function aiConfigRoutes(app: FastifyInstance) {
           const modality = modalityOf(e!);
           // For token-priced modalities (chat, embedding), expose token pricing
           const isTokenPriced = modality === 'chat' || modality === 'embedding' || modality === 'decisions';
-          const pricing = await resolvePricing(app.controlDb, organizationId, e!.canonicalId);
+          const { pct } = await resolveMarkupPct(app.controlDb, organizationId, e!.canonicalId);
           return {
             id: e!.canonicalId,
             name: e!.displayName,
             context_length: e!.routers.length > 0 ? Math.max(...e!.routers.map(r => r.contextLength)) : 0,
             modality,
             prompt_price_per_mtok: isTokenPriced && firstRouter
-              ? pricePerMtok(pricing, 'input', firstRouter.promptPricePerMtok) : null,
+              ? applyMarkup(firstRouter.promptPricePerMtok, pct) : null,
             completion_price_per_mtok: isTokenPriced && firstRouter
-              ? pricePerMtok(pricing, 'output', firstRouter.completionPricePerMtok) : null,
+              ? applyMarkup(firstRouter.completionPricePerMtok, pct) : null,
             raw_pricing: !isTokenPriced && firstRouter ? firstRouter.rawPricing ?? null : null,
           };
         }));
