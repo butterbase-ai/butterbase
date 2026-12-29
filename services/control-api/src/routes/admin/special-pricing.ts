@@ -1,19 +1,18 @@
-// Admin CRUD for special pricing: shared rates and settings, model makers' list
-// prices, and each org's flag, defaults and per-model rates. See services/ai-router/special-pricing.ts for order.
-// The book maps canonical Redis catalog ids (vendor/model — they contain '/',
-// so the id travels in the body / query string, never as a path param) to a
-// replacement markup percentage used instead of the global AI_MARKUP_PERCENT.
+// Admin CRUD for special pricing: groups and their rates, model makers' list prices,
+// the minimum markup, and which group each org is in. How a rate is chosen is
+// documented in services/ai-router/special-pricing.ts.
+// Model ids are canonical Redis catalog ids (vendor/model). They contain '/', so they
+// travel in the body or query string, never as a path param.
 import type { FastifyPluginAsync } from 'fastify';
-import { requireAdmin, type AdminUser } from '../../lib/admin-guard.js';
+import { requireAdmin } from '../../lib/admin-guard.js';
 import { fanOutQuery } from '../../services/region-resolver.js';
 
 function isValidPct(v: unknown, max = 200): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= max;
 }
 
-/** Settable percentages and their upper bounds. A field name is also its column name. */
-const SHARED_PCTS = { default_discount_pct: 100, default_markup_pct: 200, min_markup_pct: 200 } as const;
-const ORG_PCTS = { special_discount_pct: 100, special_markup_pct: 200 } as const;
+/** A group's default rates and their upper bounds. A field name is also its column name. */
+const GROUP_PCTS = { default_discount_pct: 100, default_markup_pct: 200 } as const;
 
 /** The known percentage fields present in `body`, or null if any is invalid. Null values clear. */
 function readPcts(body: Record<string, unknown>, fields: Record<string, number>): Array<[string, number | null]> | null {
@@ -22,62 +21,194 @@ function readPcts(body: Record<string, unknown>, fields: Record<string, number>)
   return present.map(([name]) => [name, body[name] as number | null]);
 }
 
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const GROUP_COLUMNS = `id, name, is_default, default_discount_pct::float8 AS default_discount_pct,
+  default_markup_pct::float8 AS default_markup_pct`;
+
 const BASE_RATES = ['input', 'cache_read', 'cache_write_5m', 'cache_write_1h', 'output'];
 const LONG_FIELDS = ['long_prompt_threshold', ...BASE_RATES.map((r) => `long_${r}`)];
 const isPositive = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v > 0;
-
-async function audit(ctrl: any, user: AdminUser, orgId: string, event: string, metadata: object): Promise<void> {
-  await ctrl.query(
-    `INSERT INTO billing_events (user_id, organization_id, event_type, metadata, created_at)
-     VALUES ($1, $2, $3, $4, now())`,
-    [user.id, orgId, event, JSON.stringify({ ...metadata, admin: user.email })],
-  );
-}
 
 const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get('/admin/special-pricing', { config: { public: true } }, async (req, reply) => {
     const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
     if (!user) return;
     const ctrl = (fastify as any).controlDb;
-    const [res, settingsRes] = await Promise.all([
+    const [groups, rates, orgs, settings] = await Promise.all([
+      ctrl.query(`SELECT ${GROUP_COLUMNS} FROM special_pricing_groups ORDER BY is_default DESC, lower(name)`),
       ctrl.query(
-        `SELECT canonical_model_id, markup_pct::float8 AS markup_pct, updated_by, updated_at
-           FROM special_model_markups ORDER BY canonical_model_id`,
+        `SELECT group_id, canonical_model_id, discount_pct::float8 AS discount_pct,
+                markup_pct::float8 AS markup_pct, updated_by, updated_at
+           FROM special_pricing_group_rates ORDER BY canonical_model_id`,
       ),
+      // Orgs with special pricing off are listed too when assigned: they keep the
+      // group from being deleted.
       ctrl.query(
-        `SELECT default_discount_pct::float8 AS default_discount_pct,
-                default_markup_pct::float8 AS default_markup_pct,
-                min_markup_pct::float8 AS min_markup_pct
-           FROM special_pricing_settings`,
+        `SELECT o.id, o.name, o.special_pricing, coalesce(o.special_pricing_group_id, d.id) AS group_id
+           FROM organizations o LEFT JOIN special_pricing_groups d ON d.is_default
+          WHERE o.special_pricing OR o.special_pricing_group_id IS NOT NULL
+          ORDER BY lower(o.name)`,
       ),
+      ctrl.query(`SELECT min_markup_pct::float8 AS min_markup_pct FROM special_pricing_settings`),
     ]);
-    const settings = settingsRes.rows[0]
-      ?? { default_discount_pct: null, default_markup_pct: null, min_markup_pct: null };
-    return { entries: res.rows, ...settings };
+    const inGroup = (rows: any[], groupId: string) =>
+      rows.filter((row) => row.group_id === groupId).map(({ group_id: _groupId, ...row }) => row);
+    return {
+      groups: groups.rows.map((g: any) => ({
+        ...g, rates: inGroup(rates.rows, g.id), organizations: inGroup(orgs.rows, g.id),
+      })),
+      min_markup_pct: settings.rows[0]?.min_markup_pct ?? null,
+    };
   });
 
-  // Shared settings. Omitted fields keep their value; null clears one.
+  // null clears the minimum, which turns discounts off.
   fastify.patch('/admin/special-pricing/settings', { config: { public: true } }, async (req, reply) => {
     const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
     if (!user) return;
     const ctrl = (fastify as any).controlDb;
-    const changes = readPcts((req.body ?? {}) as Record<string, unknown>, SHARED_PCTS);
+    const { min_markup_pct } = (req.body ?? {}) as { min_markup_pct?: unknown };
+    if (min_markup_pct !== null && !isValidPct(min_markup_pct)) {
+      reply.code(400).send({ error: 'invalid_pct' });
+      return;
+    }
+    const res = await ctrl.query(
+      `INSERT INTO special_pricing_settings (id, min_markup_pct, updated_by) VALUES (true, $1, $2)
+       ON CONFLICT (id) DO UPDATE
+          SET min_markup_pct = EXCLUDED.min_markup_pct, updated_by = EXCLUDED.updated_by, updated_at = now()
+       RETURNING min_markup_pct::float8 AS min_markup_pct`,
+      [min_markup_pct, user.id],
+    );
+    return res.rows[0];
+  });
+
+  fastify.post('/admin/special-pricing/groups', { config: { public: true } }, async (req, reply) => {
+    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
+    if (!user) return;
+    const ctrl = (fastify as any).controlDb;
+    const { name } = (req.body ?? {}) as { name?: unknown };
+    if (typeof name !== 'string' || !name.trim()) {
+      reply.code(400).send({ error: 'name_required' });
+      return;
+    }
+    const res = await ctrl.query(
+      `INSERT INTO special_pricing_groups (name, updated_by) VALUES ($1, $2)
+       ON CONFLICT DO NOTHING RETURNING ${GROUP_COLUMNS}`,
+      [name.trim(), user.id],
+    );
+    if (res.rows.length === 0) {
+      reply.code(409).send({ error: 'group_name_taken' });
+      return;
+    }
+    reply.code(201);
+    return { group: res.rows[0] };
+  });
+
+  // Default rates. Omitted fields keep their value; null clears one.
+  fastify.patch('/admin/special-pricing/groups/:groupId', { config: { public: true } }, async (req, reply) => {
+    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
+    if (!user) return;
+    const ctrl = (fastify as any).controlDb;
+    const { groupId } = req.params as { groupId: string };
+    const changes = readPcts((req.body ?? {}) as Record<string, unknown>, GROUP_PCTS);
     if (!changes || changes.length === 0) {
       reply.code(400).send({ error: 'invalid_pct' });
       return;
     }
-    const cols = changes.map(([name]) => name);
-    const res = await ctrl.query(
-      `INSERT INTO special_pricing_settings (id, updated_by, ${cols.join(', ')})
-       VALUES (true, $1, ${cols.map((_, i) => `$${i + 2}`).join(', ')})
-       ON CONFLICT (id) DO UPDATE
-          SET ${cols.map((c) => `${c} = EXCLUDED.${c}`).join(', ')}, updated_by = EXCLUDED.updated_by, updated_at = now()
-       RETURNING default_discount_pct::float8 AS default_discount_pct,
-                 default_markup_pct::float8 AS default_markup_pct,
-                 min_markup_pct::float8 AS min_markup_pct`,
-      [user.id, ...changes.map(([, value]) => value)],
-    );
-    return res.rows[0];
+    const res = UUID.test(groupId)
+      ? await ctrl.query(
+          `UPDATE special_pricing_groups
+              SET ${changes.map(([col], i) => `${col} = $${i + 3}`).join(', ')}, updated_by = $2, updated_at = now()
+            WHERE id = $1 RETURNING ${GROUP_COLUMNS}`,
+          [groupId, user.id, ...changes.map(([, value]) => value)],
+        )
+      : { rows: [] };
+    if (res.rows.length === 0) {
+      reply.code(404).send({ error: 'group_not_found' });
+      return;
+    }
+    return { group: res.rows[0] };
+  });
+
+  fastify.delete('/admin/special-pricing/groups/:groupId', { config: { public: true } }, async (req, reply) => {
+    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
+    if (!user) return;
+    const ctrl = (fastify as any).controlDb;
+    const { groupId } = req.params as { groupId: string };
+    try {
+      const res = UUID.test(groupId)
+        ? await ctrl.query(`DELETE FROM special_pricing_groups WHERE id = $1 AND NOT is_default`, [groupId])
+        : { rowCount: 0 };
+      if ((res.rowCount ?? 0) === 0) {
+        reply.code(404).send({ error: 'group_not_found' });
+        return;
+      }
+    } catch (err) {
+      if ((err as { code?: string }).code !== '23503') throw err; // foreign key: orgs are still in it
+      reply.code(409).send({ error: 'group_in_use' });
+      return;
+    }
+    reply.code(204).send();
+  });
+
+  // A group's rate for one model: a discount off list or a markup on cost.
+  fastify.put('/admin/special-pricing/groups/:groupId/rates', { config: { public: true } }, async (req, reply) => {
+    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
+    if (!user) return;
+    const ctrl = (fastify as any).controlDb;
+    const { groupId } = req.params as { groupId: string };
+    const { canonical_model_id, discount_pct, markup_pct } = (req.body ?? {}) as {
+      canonical_model_id?: string; discount_pct?: number; markup_pct?: number;
+    };
+    if (!canonical_model_id || typeof canonical_model_id !== 'string') {
+      reply.code(400).send({ error: 'canonical_model_id_required' });
+      return;
+    }
+    const isDiscount = discount_pct != null;
+    if (isDiscount === (markup_pct != null) || (isDiscount ? !isValidPct(discount_pct, 100) : !isValidPct(markup_pct))) {
+      reply.code(400).send({ error: 'invalid_pct' });
+      return;
+    }
+    // Selecting from the groups makes an unknown group a 404, not an FK error.
+    const res = UUID.test(groupId)
+      ? await ctrl.query(
+          `INSERT INTO special_pricing_group_rates (group_id, canonical_model_id, discount_pct, markup_pct, updated_by)
+           SELECT id, $2, $3::numeric, $4::numeric, $5::uuid FROM special_pricing_groups WHERE id = $1
+           ON CONFLICT (group_id, canonical_model_id)
+           DO UPDATE SET discount_pct = EXCLUDED.discount_pct, markup_pct = EXCLUDED.markup_pct,
+                         updated_by = EXCLUDED.updated_by, updated_at = now()
+           RETURNING canonical_model_id, discount_pct::float8 AS discount_pct,
+                     markup_pct::float8 AS markup_pct, updated_by, updated_at`,
+          [groupId, canonical_model_id, discount_pct ?? null, markup_pct ?? null, user.id],
+        )
+      : { rows: [] };
+    if (res.rows.length === 0) {
+      reply.code(404).send({ error: 'group_not_found' });
+      return;
+    }
+    return { entry: res.rows[0] };
+  });
+
+  fastify.delete('/admin/special-pricing/groups/:groupId/rates', { config: { public: true } }, async (req, reply) => {
+    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
+    if (!user) return;
+    const ctrl = (fastify as any).controlDb;
+    const { groupId } = req.params as { groupId: string };
+    const { model } = req.query as { model?: string };
+    if (!model) {
+      reply.code(400).send({ error: 'model_required' });
+      return;
+    }
+    const res = UUID.test(groupId)
+      ? await ctrl.query(
+          `DELETE FROM special_pricing_group_rates WHERE group_id = $1 AND canonical_model_id = $2`,
+          [groupId, model],
+        )
+      : { rowCount: 0 };
+    if ((res.rowCount ?? 0) === 0) {
+      reply.code(404).send({ error: 'entry_not_found' });
+      return;
+    }
+    reply.code(204).send();
   });
 
   fastify.get('/admin/special-pricing/list-prices', { config: { public: true } }, async (req, reply) => {
@@ -170,163 +301,53 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
     return { entries };
   });
 
-  fastify.put('/admin/special-pricing', { config: { public: true } }, async (req, reply) => {
-    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
-    if (!user) return;
-    const ctrl = (fastify as any).controlDb;
-    const { canonical_model_id, markup_pct } = (req.body ?? {}) as {
-      canonical_model_id?: string; markup_pct?: number;
-    };
-    if (!canonical_model_id || typeof canonical_model_id !== 'string') {
-      reply.code(400).send({ error: 'canonical_model_id_required' });
-      return;
-    }
-    if (!isValidPct(markup_pct)) {
-      reply.code(400).send({ error: 'invalid_markup_pct' });
-      return;
-    }
-    const res = await ctrl.query(
-      `INSERT INTO special_model_markups (canonical_model_id, markup_pct, updated_by, updated_at)
-       VALUES ($1, $2, $3, now())
-       ON CONFLICT (canonical_model_id)
-       DO UPDATE SET markup_pct = EXCLUDED.markup_pct, updated_by = EXCLUDED.updated_by, updated_at = now()
-       RETURNING canonical_model_id, markup_pct::float8 AS markup_pct, updated_by, updated_at`,
-      [canonical_model_id, markup_pct, user.id],
-    );
-    return { entry: res.rows[0] };
-  });
-
-  fastify.delete('/admin/special-pricing', { config: { public: true } }, async (req, reply) => {
-    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
-    if (!user) return;
-    const ctrl = (fastify as any).controlDb;
-    const { model } = req.query as { model?: string };
-    if (!model) {
-      reply.code(400).send({ error: 'model_required' });
-      return;
-    }
-    const res = await ctrl.query(
-      `DELETE FROM special_model_markups WHERE canonical_model_id = $1`,
-      [model],
-    );
-    if ((res.rowCount ?? 0) === 0) {
-      reply.code(404).send({ error: 'entry_not_found' });
-      return;
-    }
-    reply.code(204).send();
-  });
-
+  // The org's switch and group. Omitted fields keep their value; a null group means the default one.
   fastify.patch('/admin/organizations/:id/special-pricing', { config: { public: true } }, async (req, reply) => {
     const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
     if (!user) return;
     const ctrl = (fastify as any).controlDb;
     const { id } = req.params as { id: string };
-    // Every field is optional; an omitted one keeps its value, null clears a rate.
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const { special_pricing } = body;
+    const { special_pricing, special_pricing_group_id } = (req.body ?? {}) as Record<string, unknown>;
     if (special_pricing !== undefined && typeof special_pricing !== 'boolean') {
       reply.code(400).send({ error: 'special_pricing_required' });
       return;
     }
-    const pcts = readPcts(body, ORG_PCTS);
-    if (!pcts) {
-      reply.code(400).send({ error: 'invalid_pct' });
+    if (special_pricing_group_id != null
+        && !(typeof special_pricing_group_id === 'string' && UUID.test(special_pricing_group_id))) {
+      reply.code(400).send({ error: 'group_not_found' });
       return;
     }
-    const changes: Array<[string, unknown]> = [
-      ...(special_pricing === undefined ? [] : [['special_pricing', special_pricing] as [string, unknown]]),
-      ...pcts,
-    ];
+    const changes = Object.entries({ special_pricing, special_pricing_group_id }).filter(([, v]) => v !== undefined);
     if (changes.length === 0) {
       reply.code(400).send({ error: 'special_pricing_required' });
       return;
     }
-    const res = await ctrl.query(
-      `UPDATE organizations SET ${changes.map(([name], i) => `${name} = $${i + 2}`).join(', ')}, updated_at = now()
-        WHERE id = $1
-       RETURNING id, special_pricing, special_discount_pct::float8 AS special_discount_pct,
-                 special_markup_pct::float8 AS special_markup_pct`,
-      [id, ...changes.map(([, value]) => value)],
-    );
+    let res;
+    try {
+      res = await ctrl.query(
+        `UPDATE organizations SET ${changes.map(([name], i) => `${name} = $${i + 2}`).join(', ')}, updated_at = now()
+          WHERE id = $1 RETURNING id, special_pricing, special_pricing_group_id`,
+        [id, ...changes.map(([, value]) => value)],
+      );
+    } catch (err) {
+      if ((err as { code?: string }).code !== '23503') throw err; // foreign key: no such group
+      reply.code(400).send({ error: 'group_not_found' });
+      return;
+    }
     if (res.rows.length === 0) {
       reply.code(404).send({ error: 'organization_not_found' });
       return;
     }
     const { id: _id, ...saved } = res.rows[0];
-    await audit(ctrl, user, id, special_pricing === undefined ? 'special_pricing_rate_set' : 'special_pricing_toggled', saved);
+    await ctrl.query(
+      `INSERT INTO billing_events (user_id, organization_id, event_type, metadata, created_at)
+       VALUES ($1, $2, $3, $4, now())`,
+      [
+        user.id, id, special_pricing === undefined ? 'special_pricing_group_set' : 'special_pricing_toggled',
+        JSON.stringify({ ...saved, admin: user.email }),
+      ],
+    );
     return res.rows[0];
-  });
-
-  // One org's own per-model rates. Each is a discount off list or a markup on cost.
-  fastify.get('/admin/organizations/:id/special-pricing/models', { config: { public: true } }, async (req, reply) => {
-    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
-    if (!user) return;
-    const ctrl = (fastify as any).controlDb;
-    const { id } = req.params as { id: string };
-    const res = await ctrl.query(
-      `SELECT canonical_model_id, discount_pct::float8 AS discount_pct, markup_pct::float8 AS markup_pct, updated_by, updated_at
-         FROM organization_model_rates WHERE organization_id = $1 ORDER BY canonical_model_id`,
-      [id],
-    );
-    return { entries: res.rows };
-  });
-
-  fastify.put('/admin/organizations/:id/special-pricing/models', { config: { public: true } }, async (req, reply) => {
-    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
-    if (!user) return;
-    const ctrl = (fastify as any).controlDb;
-    const { id } = req.params as { id: string };
-    const { canonical_model_id, discount_pct, markup_pct } = (req.body ?? {}) as {
-      canonical_model_id?: string; discount_pct?: number; markup_pct?: number;
-    };
-    if (!canonical_model_id || typeof canonical_model_id !== 'string') {
-      reply.code(400).send({ error: 'canonical_model_id_required' });
-      return;
-    }
-    const isDiscount = discount_pct != null;
-    if (isDiscount === (markup_pct != null) || (isDiscount ? !isValidPct(discount_pct, 100) : !isValidPct(markup_pct))) {
-      reply.code(400).send({ error: 'invalid_pct' });
-      return;
-    }
-    // Selecting from organizations makes an unknown org a 404, not an FK error.
-    const res = await ctrl.query(
-      `INSERT INTO organization_model_rates (organization_id, canonical_model_id, discount_pct, markup_pct, updated_by)
-       SELECT id, $2, $3::numeric, $4::numeric, $5::uuid FROM organizations WHERE id = $1
-       ON CONFLICT (organization_id, canonical_model_id)
-       DO UPDATE SET discount_pct = EXCLUDED.discount_pct, markup_pct = EXCLUDED.markup_pct, updated_by = EXCLUDED.updated_by, updated_at = now()
-       RETURNING canonical_model_id, discount_pct::float8 AS discount_pct, markup_pct::float8 AS markup_pct, updated_by, updated_at`,
-      [id, canonical_model_id, discount_pct ?? null, markup_pct ?? null, user.id],
-    );
-    if (res.rows.length === 0) {
-      reply.code(404).send({ error: 'organization_not_found' });
-      return;
-    }
-    await audit(ctrl, user, id, 'special_pricing_model_rate_set', {
-      canonical_model_id, discount_pct: discount_pct ?? null, markup_pct: markup_pct ?? null,
-    });
-    return { entry: res.rows[0] };
-  });
-
-  fastify.delete('/admin/organizations/:id/special-pricing/models', { config: { public: true } }, async (req, reply) => {
-    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
-    if (!user) return;
-    const ctrl = (fastify as any).controlDb;
-    const { id } = req.params as { id: string };
-    const { model } = req.query as { model?: string };
-    if (!model) {
-      reply.code(400).send({ error: 'model_required' });
-      return;
-    }
-    const res = await ctrl.query(
-      `DELETE FROM organization_model_rates WHERE organization_id = $1 AND canonical_model_id = $2`,
-      [id, model],
-    );
-    if ((res.rowCount ?? 0) === 0) {
-      reply.code(404).send({ error: 'entry_not_found' });
-      return;
-    }
-    await audit(ctrl, user, id, 'special_pricing_model_rate_removed', { canonical_model_id: model });
-    reply.code(204).send();
   });
 };
 

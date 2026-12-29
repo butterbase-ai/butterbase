@@ -42,138 +42,115 @@ describe('/admin/special-pricing', () => {
     expect(r.statusCode).toBe(403);
   });
 
-  it('GET lists book entries', async () => {
-    const db = makeControlDbMock((sql) =>
-      sql.includes('FROM special_model_markups')
-        ? { rows: [{ canonical_model_id: 'anthropic/claude-haiku-4.5', markup_pct: 12.5, updated_by: 'admin-uid', updated_at: '2026-08-12T00:00:00Z' }] }
-        : null);
-    const app = await makeApp(db);
-    const r = await app.inject({ method: 'GET', url: '/admin/special-pricing', headers: AUTH });
-    expect(r.statusCode).toBe(200);
-    expect(r.json().entries[0].canonical_model_id).toBe('anthropic/claude-haiku-4.5');
-  });
+  const G1 = '00000000-0000-0000-0000-0000000000a1';
+  const fkError = () => { throw Object.assign(new Error('fk'), { code: '23503' }); };
 
-  it('PUT upserts and returns the entry', async () => {
-    let captured: unknown[] = [];
-    const db = makeControlDbMock((sql, params) => {
-      if (sql.includes('INSERT INTO special_model_markups')) {
-        captured = params;
-        return { rows: [{ canonical_model_id: params[0], markup_pct: params[1], updated_by: params[2], updated_at: '2026-08-12T00:00:00Z' }] };
-      }
+  it('GET returns each group with its rates and organizations', async () => {
+    const db = makeControlDbMock((sql) => {
+      if (sql.includes('FROM organizations')) return { rows: [{ id: 'org-1', name: 'Acme', special_pricing: true, group_id: G1 }] };
+      if (sql.includes('FROM special_pricing_groups')) return { rows: [{ id: 'd', name: 'Default' }, { id: G1, name: 'Gold' }] };
+      if (sql.includes('FROM special_pricing_group_rates')) return { rows: [{ group_id: 'd', canonical_model_id: 'a/b', markup_pct: 12 }] };
       return null;
     });
-    const app = await makeApp(db);
-    const r = await app.inject({
-      method: 'PUT', url: '/admin/special-pricing', headers: AUTH,
-      payload: { canonical_model_id: 'openai/gpt-image-2', markup_pct: 15 },
+    const r = await (await makeApp(db)).inject({ method: 'GET', url: '/admin/special-pricing', headers: AUTH });
+    expect(r.json()).toEqual({
+      groups: [
+        { id: 'd', name: 'Default', rates: [{ canonical_model_id: 'a/b', markup_pct: 12 }], organizations: [] },
+        { id: G1, name: 'Gold', rates: [], organizations: [{ id: 'org-1', name: 'Acme', special_pricing: true }] },
+      ],
+      min_markup_pct: null,
     });
-    expect(r.statusCode).toBe(200);
-    expect(captured[0]).toBe('openai/gpt-image-2');
-    expect(captured[1]).toBe(15);
-    expect(captured[2]).toBe('admin-uid');
   });
 
-  it('PUT rejects out-of-range pct', async () => {
-    const app = await makeApp(makeControlDbMock(() => null));
-    const r = await app.inject({
-      method: 'PUT', url: '/admin/special-pricing', headers: AUTH,
-      payload: { canonical_model_id: 'a/b', markup_pct: 201 },
-    });
-    expect(r.statusCode).toBe(400);
-    expect(r.json().error).toBe('invalid_markup_pct');
-  });
-
-  it('PUT rejects missing model id', async () => {
-    const app = await makeApp(makeControlDbMock(() => null));
-    const r = await app.inject({
-      method: 'PUT', url: '/admin/special-pricing', headers: AUTH,
-      payload: { markup_pct: 10 },
-    });
-    expect(r.statusCode).toBe(400);
-    expect(r.json().error).toBe('canonical_model_id_required');
-  });
-
-  it('DELETE removes by ?model= and 404s when absent', async () => {
-    const db = makeControlDbMock((sql, params) =>
-      sql.includes('DELETE FROM special_model_markups')
-        ? { rows: [], rowCount: params[0] === 'a/b' ? 1 : 0 }
-        : null);
-    const app = await makeApp(db);
-    const hit = await app.inject({ method: 'DELETE', url: `/admin/special-pricing?model=${encodeURIComponent('a/b')}`, headers: AUTH });
-    expect(hit.statusCode).toBe(204);
-    const miss = await app.inject({ method: 'DELETE', url: `/admin/special-pricing?model=${encodeURIComponent('x/y')}`, headers: AUTH });
-    expect(miss.statusCode).toBe(404);
-  });
-
-  it('PATCH org toggle updates flag and audits', async () => {
-    const sqls: string[] = [];
-    const db = makeControlDbMock((sql, params) => {
-      sqls.push(sql);
-      if (sql.includes('UPDATE organizations')) {
-        return { rows: [{ id: 'org-1', special_pricing: params[1], special_markup_pct: null }], rowCount: 1 };
-      }
-      if (sql.includes('INSERT INTO billing_events')) return { rows: [] };
-      return null;
-    });
-    const app = await makeApp(db);
-    const r = await app.inject({
-      method: 'PATCH', url: '/admin/organizations/org-1/special-pricing', headers: AUTH,
-      payload: { special_pricing: true },
-    });
-    expect(r.statusCode).toBe(200);
-    expect(r.json()).toEqual({ id: 'org-1', special_pricing: true, special_markup_pct: null });
-    expect(sqls.some(s => s.includes('INSERT INTO billing_events'))).toBe(true);
-  });
-
-  it.each([[12.5], [0], [null]])('PATCH sets only the org rate to %s', async (pct) => {
-    let captured: unknown[] = [];
-    let event: unknown[] = [];
-    const db = makeControlDbMock((sql, params) => {
-      if (sql.includes('UPDATE organizations')) {
-        captured = params;
-        return { rows: [{ id: 'org-1', special_pricing: true, special_markup_pct: pct }] };
-      }
-      if (sql.includes('INSERT INTO billing_events')) event = params;
-      return null;
-    });
-    const app = await makeApp(db);
-    const r = await app.inject({
-      method: 'PATCH', url: '/admin/organizations/org-1/special-pricing', headers: AUTH,
-      payload: { special_markup_pct: pct },
-    });
-    expect(r.statusCode).toBe(200);
-    expect(captured).toEqual(['org-1', pct]);
-    expect(event[2]).toBe('special_pricing_rate_set');
-  });
-
-  it.each([[{}], [{ special_pricing: null }], [{ special_markup_pct: 201 }], [{ special_markup_pct: '10' }], [{ special_discount_pct: 101 }]])(
-    'PATCH rejects %j', async (payload) => {
-      const app = await makeApp(makeControlDbMock(() => null));
-      const r = await app.inject({
-        method: 'PATCH', url: '/admin/organizations/org-1/special-pricing', headers: AUTH, payload,
+  it.each([[0, 200], [null, 200], [-1, 400], [201, 400], [undefined, 400]])(
+    'PATCH minimum markup %s returns %i', async (min_markup_pct, status) => {
+      const db = makeControlDbMock((sql, p) =>
+        sql.includes('INSERT INTO special_pricing_settings') ? { rows: [{ min_markup_pct: p[0] }] } : null);
+      const r = await (await makeApp(db)).inject({
+        method: 'PATCH', url: '/admin/special-pricing/settings', headers: AUTH, payload: { min_markup_pct },
       });
-      expect(r.statusCode).toBe(400);
+      expect(r.statusCode).toBe(status);
+      if (status === 200) expect(r.json()).toEqual({ min_markup_pct });
     });
 
-  it.each([
-    [{ default_discount_pct: 15 }, 200], [{ min_markup_pct: 0 }, 200], [{ default_markup_pct: null }, 200],
-    [{ default_discount_pct: 101 }, 400], [{ min_markup_pct: -1 }, 400], [{}, 400],
-  ])('PATCH settings %j returns %i', async (payload, status) => {
-    let sql = '';
-    let params: unknown[] = [];
-    const db = makeControlDbMock((q, p) => {
-      if (!q.includes('INSERT INTO special_pricing_settings')) return null;
-      sql = q; params = p;
-      return { rows: [payload] };
+  describe('groups', () => {
+    const URL = '/admin/special-pricing/groups';
+
+    it.each([[' Gold ', 201], ['Taken', 409], ['  ', 400], [undefined, 400]])('POST %j returns %i', async (name, status) => {
+      const db = makeControlDbMock((sql, p) =>
+        sql.includes('INSERT INTO special_pricing_groups') && p[0] === 'Gold' ? { rows: [{ id: G1, name: p[0] }] } : null);
+      const r = await (await makeApp(db)).inject({ method: 'POST', url: URL, headers: AUTH, payload: { name } });
+      expect(r.statusCode).toBe(status);
     });
-    const app = await makeApp(db);
-    const r = await app.inject({ method: 'PATCH', url: '/admin/special-pricing/settings', headers: AUTH, payload });
-    expect(r.statusCode).toBe(status);
-    if (status === 200) {
-      const [[name, value]] = Object.entries(payload);
-      expect(params).toEqual(['admin-uid', value]);
-      expect(sql).toContain(`SET ${name} = EXCLUDED.${name}, updated_by`); // other settings untouched
-    }
+
+    it.each([
+      [G1, { default_discount_pct: 15 }, 200], [G1, { default_markup_pct: null }, 200],
+      [G1, { default_discount_pct: 101 }, 400], [G1, { default_markup_pct: '5' }, 400], [G1, {}, 400],
+      ['not-a-uuid', { default_markup_pct: 5 }, 404],
+    ])('PATCH %s %j returns %i', async (id, payload, status) => {
+      let sql = '';
+      let params: unknown[] = [];
+      const db = makeControlDbMock((q, p) => {
+        if (!q.includes('UPDATE special_pricing_groups')) return null;
+        sql = q; params = p;
+        return { rows: [{ id }] };
+      });
+      const r = await (await makeApp(db)).inject({ method: 'PATCH', url: `${URL}/${id}`, headers: AUTH, payload });
+      expect(r.statusCode).toBe(status);
+      if (status === 200) {
+        const [[name, value]] = Object.entries(payload);
+        expect(params).toEqual([G1, 'admin-uid', value]);
+        expect(sql).toMatch(new RegExp(`SET ${name} = \\$3, updated_by`)); // the other default is untouched
+      }
+    });
+
+    it.each([
+      ['deletes an unused group', () => ({ rows: [], rowCount: 1 }), 204],
+      ['404s for the default or an unknown group', () => ({ rows: [], rowCount: 0 }), 404],
+      ['409s while organizations are in it', fkError, 409],
+    ])('DELETE %s', async (_name, result, status) => {
+      const db = makeControlDbMock((sql) => (sql.includes('DELETE FROM special_pricing_groups') ? result() : null));
+      const r = await (await makeApp(db)).inject({ method: 'DELETE', url: `${URL}/${G1}`, headers: AUTH });
+      expect(r.statusCode).toBe(status);
+    });
+
+    it.each([
+      [{ markup_pct: 0 }, null, 0], [{ discount_pct: 25 }, 25, null],
+    ])('PUT rate %j saves it for that group', async (rate, discount, markup) => {
+      let saved: unknown[] = [];
+      const db = makeControlDbMock((sql, params) => {
+        if (!sql.includes('INSERT INTO special_pricing_group_rates')) return null;
+        saved = params;
+        return { rows: [{ canonical_model_id: params[1] }] };
+      });
+      const r = await (await makeApp(db)).inject({
+        method: 'PUT', url: `${URL}/${G1}/rates`, headers: AUTH, payload: { canonical_model_id: 'a/b', ...rate },
+      });
+      expect(r.statusCode).toBe(200);
+      expect(saved).toEqual([G1, 'a/b', discount, markup, 'admin-uid']);
+    });
+
+    it.each([
+      [{ markup_pct: 10 }, 400], [{ canonical_model_id: 'a/b', markup_pct: 201 }, 400],
+      [{ canonical_model_id: 'a/b', markup_pct: null }, 400],
+      [{ canonical_model_id: 'a/b', discount_pct: 101 }, 400],
+      [{ canonical_model_id: 'a/b', discount_pct: 10, markup_pct: 10 }, 400],
+      [{ canonical_model_id: 'a/b', markup_pct: 10 }, 404], // mock returns no group row
+    ])('PUT rate %j returns %i', async (payload, status) => {
+      const app = await makeApp(makeControlDbMock(() => null));
+      const r = await app.inject({ method: 'PUT', url: `${URL}/${G1}/rates`, headers: AUTH, payload });
+      expect(r.statusCode).toBe(status);
+    });
+
+    it('DELETE rate is scoped to the group', async () => {
+      const db = makeControlDbMock((sql, params) =>
+        sql.includes('DELETE FROM special_pricing_group_rates')
+          ? { rows: [], rowCount: params[0] === G1 && params[1] === 'a/b' ? 1 : 0 } : null);
+      const app = await makeApp(db);
+      const del = (id: string) => app.inject({ method: 'DELETE', url: `${URL}/${id}/rates?model=a%2Fb`, headers: AUTH });
+      expect((await del(G1)).statusCode).toBe(204);
+      expect((await del(G1.replace('a1', 'a2'))).statusCode).toBe(404);
+    });
   });
 
   describe('list prices', () => {
@@ -216,63 +193,44 @@ describe('/admin/special-pricing', () => {
     ]);
   });
 
-  describe('per-org model rates', () => {
-    const URL = '/admin/organizations/org-1/special-pricing/models';
+  describe('PATCH org', () => {
+    const URL = '/admin/organizations/org-1/special-pricing';
 
     it.each([
-      [{ markup_pct: 0 }, null, 0], [{ discount_pct: 25 }, 25, null],
-    ])('PUT %j saves the rate for that org and audits', async (rate, discount, markup) => {
-      let saved: unknown[] = [];
+      [{ special_pricing: true }, [true], 'special_pricing_toggled'],
+      [{ special_pricing_group_id: G1 }, [G1], 'special_pricing_group_set'],
+      [{ special_pricing_group_id: null }, [null], 'special_pricing_group_set'],
+    ])('%j saves only that and audits', async (payload, values, eventType) => {
+      let captured: unknown[] = [];
       let event: unknown[] = [];
       const db = makeControlDbMock((sql, params) => {
-        if (sql.includes('INSERT INTO organization_model_rates')) {
-          saved = params;
-          return { rows: [{ canonical_model_id: params[1], discount_pct: params[2], markup_pct: params[3] }] };
+        if (sql.includes('UPDATE organizations')) {
+          captured = params;
+          return { rows: [{ id: 'org-1', special_pricing: true, special_pricing_group_id: null }] };
         }
         if (sql.includes('INSERT INTO billing_events')) event = params;
         return null;
       });
-      const app = await makeApp(db);
-      const r = await app.inject({
-        method: 'PUT', url: URL, headers: AUTH, payload: { canonical_model_id: 'a/b', ...rate },
-      });
+      const r = await (await makeApp(db)).inject({ method: 'PATCH', url: URL, headers: AUTH, payload });
       expect(r.statusCode).toBe(200);
-      expect(saved).toEqual(['org-1', 'a/b', discount, markup, 'admin-uid']);
-      expect(event[1]).toBe('org-1');
+      expect(captured).toEqual(['org-1', ...values]);
+      expect(event.slice(0, 3)).toEqual(['admin-uid', 'org-1', eventType]);
     });
 
     it.each([
-      [{ markup_pct: 10 }, 400], [{ canonical_model_id: 'a/b', markup_pct: 201 }, 400],
-      [{ canonical_model_id: 'a/b', markup_pct: null }, 400],
-      [{ canonical_model_id: 'a/b', discount_pct: 101 }, 400],
-      [{ canonical_model_id: 'a/b', discount_pct: 10, markup_pct: 10 }, 400],
-      [{ canonical_model_id: 'a/b', markup_pct: 10 }, 404], // mock returns no org row
-    ])('PUT %j returns %i', async (payload, status) => {
+      [{}, 400], [{ special_pricing: null }, 400], [{ special_pricing_group_id: 'gold' }, 400],
+      [{ special_pricing: true }, 404], // mock returns no org row
+    ])('%j returns %i', async (payload, status) => {
       const app = await makeApp(makeControlDbMock(() => null));
-      const r = await app.inject({ method: 'PUT', url: URL, headers: AUTH, payload });
+      const r = await app.inject({ method: 'PATCH', url: URL, headers: AUTH, payload });
       expect(r.statusCode).toBe(status);
     });
 
-    it('DELETE is scoped to the org', async () => {
-      const db = makeControlDbMock((sql, params) =>
-        sql.includes('DELETE FROM organization_model_rates')
-          ? { rows: [], rowCount: params[0] === 'org-1' && params[1] === 'a/b' ? 1 : 0 } : null);
-      const app = await makeApp(db);
-      const hit = await app.inject({ method: 'DELETE', url: `${URL}?model=a%2Fb`, headers: AUTH });
-      expect(hit.statusCode).toBe(204);
-      const miss = await app.inject({ method: 'DELETE', url: `${URL.replace('org-1', 'org-2')}?model=a%2Fb`, headers: AUTH });
-      expect(miss.statusCode).toBe(404);
+    it('rejects a group that does not exist', async () => {
+      const app = await makeApp(makeControlDbMock((sql) => (sql.includes('UPDATE organizations') ? fkError() : null)));
+      const r = await app.inject({ method: 'PATCH', url: URL, headers: AUTH, payload: { special_pricing_group_id: G1 } });
+      expect(r.statusCode).toBe(400);
+      expect(r.json().error).toBe('group_not_found');
     });
-  });
-
-  it('PATCH 404s for unknown org', async () => {
-    const db = makeControlDbMock((sql) =>
-      sql.includes('UPDATE organizations') ? { rows: [], rowCount: 0 } : null);
-    const app = await makeApp(db);
-    const r = await app.inject({
-      method: 'PATCH', url: '/admin/organizations/nope/special-pricing', headers: AUTH,
-      payload: { special_pricing: true },
-    });
-    expect(r.statusCode).toBe(404);
   });
 });
