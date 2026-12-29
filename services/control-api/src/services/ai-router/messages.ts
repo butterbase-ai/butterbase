@@ -66,7 +66,7 @@ function priceNativeCall(
 ) {
   const tokens = anthropicTokens(rawUsage);
   const providerCost = realCostUsd ?? billedCostUsd;
-  const listPriced = ctx.listTerms && ctx.listPrice && tokens;
+  const listPriced = ctx.discountPct != null && ctx.listPrice && tokens;
   return {
     charge: priceCall(ctx, listPriced ? providerCost : billedCostUsd, tokens),
     providerCost,

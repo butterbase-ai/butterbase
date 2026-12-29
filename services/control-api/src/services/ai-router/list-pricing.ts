@@ -1,8 +1,8 @@
 // Pricing off the model maker's list price, for special-pricing orgs.
 //
-// The customer pays a discount off list, never less than our cost plus a minimum
-// markup. List price depends only on the model and the tokens used, so the price
-// does not change with the provider that serves the call unless the minimum applies.
+// The customer pays a discount off list, never less than our cost plus the markup
+// that applies to the model. List price depends only on the model and the tokens
+// used, so the price changes with the provider only when that minimum applies.
 
 import { applyMarkup } from './markup.js';
 import type { MarkupSource } from './special-pricing.js';
@@ -23,12 +23,6 @@ export interface ListPrice {
   longPrompt: { threshold: number; rates: TokenRates } | null;
 }
 
-/** An org's terms for models that have a list price. */
-export interface ListTerms {
-  discountPct: number;
-  minMarkupPct: number;
-}
-
 /** Disjoint token counts: no token appears in two fields. */
 export interface TokenBreakdown {
   input: number;
@@ -42,16 +36,17 @@ export interface TokenBreakdown {
 export interface PricingContext {
   markupPct: number;
   markupSource: MarkupSource;
-  /** The model's list price. Recorded on every call; used to charge only when `listTerms` is set. */
+  /** The model's list price. Recorded on every call; used to charge only when `discountPct` is set. */
   listPrice?: ListPrice | null;
-  listTerms?: ListTerms | null;
+  /** The org's discount off list. Null means the call is charged cost plus markup. */
+  discountPct?: number | null;
 }
 
 export interface Charge {
   usd: number;
   /** What the call would cost at the maker's list price; null when unknown. */
   listCostUsd: number | null;
-  /** Null for list-priced calls, where no markup produced the charge. */
+  /** Null when the discount off list set the charge. */
   markupPct: number | null;
   source: MarkupSource | 'list' | 'list_floor';
 }
@@ -114,35 +109,29 @@ export function listCostUsd(price: ListPrice, t: TokenBreakdown): number {
 }
 
 /**
- * What to charge for a call that cost us `costUsd`. Falls back to cost plus
- * markup when the org has no list pricing for this model, or when the provider
- * reported no tokens to price.
+ * What to charge for a call that cost us `costUsd`: the discounted list price, but
+ * at least cost plus markup. Just cost plus markup when the org has no discount, or
+ * there is no list price or token count to apply it to.
  */
 export function priceCall(ctx: PricingContext, costUsd: number, tokens: TokenBreakdown | null): Charge {
-  const terms = ctx.listTerms;
   const listCost = ctx.listPrice && tokens ? listCostUsd(ctx.listPrice, tokens) : null;
-  if (!terms || listCost === null) {
-    return {
-      usd: applyMarkup(costUsd, ctx.markupPct), listCostUsd: listCost,
-      markupPct: ctx.markupPct, source: ctx.markupSource,
-    };
+  const discounted = ctx.discountPct == null || listCost === null ? null : listCost * (1 - ctx.discountPct / 100);
+  const markedUp = applyMarkup(costUsd, ctx.markupPct);
+  if (discounted !== null && discounted >= markedUp) {
+    return { usd: discounted, listCostUsd: listCost, markupPct: null, source: 'list' };
   }
-  const discounted = listCost * (1 - terms.discountPct / 100);
-  const floor = applyMarkup(costUsd, terms.minMarkupPct);
-  return floor > discounted
-    ? { usd: floor, listCostUsd: listCost, markupPct: terms.minMarkupPct, source: 'list_floor' }
-    : { usd: discounted, listCostUsd: listCost, markupPct: null, source: 'list' };
+  return {
+    usd: markedUp, listCostUsd: listCost, markupPct: ctx.markupPct,
+    source: discounted === null ? ctx.markupSource : 'list_floor',
+  };
 }
 
 /** Credits to hold before a call, given the worst-case provider cost. */
 export function reserveForCall(
   ctx: PricingContext, worstCostUsd: number, promptTokens: number, maxTokens: number,
 ): number {
-  const markedUp = worstCostUsd * (1 + ctx.markupPct / 100);
-  if (!ctx.listPrice || !ctx.listTerms) return markedUp;
   const tokens = { input: promptTokens, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, output: maxTokens };
-  // The call may still settle at cost plus markup, so hold enough for either.
-  return Math.max(markedUp, priceCall(ctx, worstCostUsd, tokens).usd);
+  return priceCall(ctx, worstCostUsd, tokens).usd;
 }
 
 /** The org's price per million input or output tokens at normal prompt length, for display. */

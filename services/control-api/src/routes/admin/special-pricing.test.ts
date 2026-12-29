@@ -58,20 +58,8 @@ describe('/admin/special-pricing', () => {
         { id: 'd', name: 'Default', rates: [{ canonical_model_id: 'a/b', markup_pct: 12 }], organizations: [] },
         { id: G1, name: 'Gold', rates: [], organizations: [{ id: 'org-1', name: 'Acme', special_pricing: true }] },
       ],
-      min_markup_pct: null,
     });
   });
-
-  it.each([[0, 200], [null, 200], [-1, 400], [201, 400], [undefined, 400]])(
-    'PATCH minimum markup %s returns %i', async (min_markup_pct, status) => {
-      const db = makeControlDbMock((sql, p) =>
-        sql.includes('INSERT INTO special_pricing_settings') ? { rows: [{ min_markup_pct: p[0] }] } : null);
-      const r = await (await makeApp(db)).inject({
-        method: 'PATCH', url: '/admin/special-pricing/settings', headers: AUTH, payload: { min_markup_pct },
-      });
-      expect(r.statusCode).toBe(status);
-      if (status === 200) expect(r.json()).toEqual({ min_markup_pct });
-    });
 
   describe('groups', () => {
     const URL = '/admin/special-pricing/groups';
@@ -115,7 +103,7 @@ describe('/admin/special-pricing', () => {
     });
 
     it.each([
-      [{ markup_pct: 0 }, null, 0], [{ discount_pct: 25 }, 25, null],
+      [{ markup_pct: 0 }, null, 0], [{ discount_pct: 25 }, 25, null], [{ discount_pct: 10, markup_pct: 5 }, 10, 5],
     ])('PUT rate %j saves it for that group', async (rate, discount, markup) => {
       let saved: unknown[] = [];
       const db = makeControlDbMock((sql, params) => {
@@ -134,7 +122,7 @@ describe('/admin/special-pricing', () => {
       [{ markup_pct: 10 }, 400], [{ canonical_model_id: 'a/b', markup_pct: 201 }, 400],
       [{ canonical_model_id: 'a/b', markup_pct: null }, 400],
       [{ canonical_model_id: 'a/b', discount_pct: 101 }, 400],
-      [{ canonical_model_id: 'a/b', discount_pct: 10, markup_pct: 10 }, 400],
+      [{ canonical_model_id: 'a/b', discount_pct: 10, markup_pct: 201 }, 400],
       [{ canonical_model_id: 'a/b', markup_pct: 10 }, 404], // mock returns no group row
     ])('PUT rate %j returns %i', async (payload, status) => {
       const app = await makeApp(makeControlDbMock(() => null));

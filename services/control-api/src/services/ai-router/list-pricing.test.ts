@@ -15,7 +15,7 @@ const TIERED: ListPrice = {
 const M = 1_000_000;
 const tokens = (t: object) => ({ input: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, output: 0, ...t });
 const ctx = (over: Partial<PricingContext> = {}): PricingContext => ({
-  markupPct: 20, markupSource: 'special', listPrice: FLAT, listTerms: { discountPct: 25, minMarkupPct: 10 }, ...over,
+  markupPct: 10, markupSource: 'special', listPrice: FLAT, discountPct: 25, ...over,
 });
 
 describe('token split', () => {
@@ -74,19 +74,19 @@ describe('priceCall', () => {
     expect(priceCall(ctx(), 1.3, call)).toEqual(expected);
   });
 
-  it('never charges less than cost plus the minimum markup', () => {
+  it('never charges less than cost plus the markup', () => {
     const r = priceCall(ctx(), 2, call);
     expect(r).toMatchObject({ listCostUsd: 2, markupPct: 10, source: 'list_floor' });
     expect(r.usd).toBeCloseTo(2.2, 9);
   });
 
-  it('charges cost plus markup without list terms, and still records list', () => {
-    const r = priceCall(ctx({ listTerms: null }), 1, call);
-    expect(r).toEqual({ usd: 1.2, listCostUsd: 2, markupPct: 20, source: 'special' });
+  it('charges cost plus markup without a discount, and still records list', () => {
+    const r = priceCall(ctx({ discountPct: null }), 1, call);
+    expect(r).toEqual({ usd: 1.1, listCostUsd: 2, markupPct: 10, source: 'special' });
   });
 
   it('charges cost plus markup when no tokens were reported', () => {
-    expect(priceCall(ctx(), 1, null)).toEqual({ usd: 1.2, listCostUsd: null, markupPct: 20, source: 'special' });
+    expect(priceCall(ctx(), 1, null)).toEqual({ usd: 1.1, listCostUsd: null, markupPct: 10, source: 'special' });
   });
 });
 
@@ -94,8 +94,8 @@ describe('reserveForCall', () => {
   it('covers the discounted list price when it is above cost plus markup', () => {
     expect(reserveForCall(ctx(), 0.5, M, 0)).toBeCloseTo(1.5, 9);
   });
-  it('covers cost plus markup, which applies if no tokens are reported', () => {
-    expect(reserveForCall(ctx(), 1.4, M, 0)).toBeCloseTo(1.68, 9);
+  it('covers cost plus markup when that is higher', () => {
+    expect(reserveForCall(ctx(), 1.6, M, 0)).toBeCloseTo(1.76, 9);
   });
 });
 

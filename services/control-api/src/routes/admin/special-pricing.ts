@@ -1,5 +1,5 @@
 // Admin CRUD for special pricing: groups and their rates, model makers' list prices,
-// the minimum markup, and which group each org is in. How a rate is chosen is
+// and which group each org is in. How a rate is chosen is
 // documented in services/ai-router/special-pricing.ts.
 // Model ids are canonical Redis catalog ids (vendor/model). They contain '/', so they
 // travel in the body or query string, never as a path param.
@@ -34,7 +34,7 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
     const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
     if (!user) return;
     const ctrl = (fastify as any).controlDb;
-    const [groups, rates, orgs, settings] = await Promise.all([
+    const [groups, rates, orgs] = await Promise.all([
       ctrl.query(`SELECT ${GROUP_COLUMNS} FROM special_pricing_groups ORDER BY is_default DESC, lower(name)`),
       ctrl.query(
         `SELECT group_id, canonical_model_id, discount_pct::float8 AS discount_pct,
@@ -49,7 +49,6 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
           WHERE o.special_pricing OR o.special_pricing_group_id IS NOT NULL
           ORDER BY lower(o.name)`,
       ),
-      ctrl.query(`SELECT min_markup_pct::float8 AS min_markup_pct FROM special_pricing_settings`),
     ]);
     const inGroup = (rows: any[], groupId: string) =>
       rows.filter((row) => row.group_id === groupId).map(({ group_id: _groupId, ...row }) => row);
@@ -57,28 +56,7 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
       groups: groups.rows.map((g: any) => ({
         ...g, rates: inGroup(rates.rows, g.id), organizations: inGroup(orgs.rows, g.id),
       })),
-      min_markup_pct: settings.rows[0]?.min_markup_pct ?? null,
     };
-  });
-
-  // null clears the minimum, which turns discounts off.
-  fastify.patch('/admin/special-pricing/settings', { config: { public: true } }, async (req, reply) => {
-    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
-    if (!user) return;
-    const ctrl = (fastify as any).controlDb;
-    const { min_markup_pct } = (req.body ?? {}) as { min_markup_pct?: unknown };
-    if (min_markup_pct !== null && !isValidPct(min_markup_pct)) {
-      reply.code(400).send({ error: 'invalid_pct' });
-      return;
-    }
-    const res = await ctrl.query(
-      `INSERT INTO special_pricing_settings (id, min_markup_pct, updated_by) VALUES (true, $1, $2)
-       ON CONFLICT (id) DO UPDATE
-          SET min_markup_pct = EXCLUDED.min_markup_pct, updated_by = EXCLUDED.updated_by, updated_at = now()
-       RETURNING min_markup_pct::float8 AS min_markup_pct`,
-      [min_markup_pct, user.id],
-    );
-    return res.rows[0];
   });
 
   fastify.post('/admin/special-pricing/groups', { config: { public: true } }, async (req, reply) => {
@@ -150,21 +128,24 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
     reply.code(204).send();
   });
 
-  // A group's rate for one model: a discount off list or a markup on cost.
+  // A group's rate for one model: a discount off list, a markup on cost, or both.
+  // Replaces both, so an omitted one is cleared.
   fastify.put('/admin/special-pricing/groups/:groupId/rates', { config: { public: true } }, async (req, reply) => {
     const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
     if (!user) return;
     const ctrl = (fastify as any).controlDb;
     const { groupId } = req.params as { groupId: string };
     const { canonical_model_id, discount_pct, markup_pct } = (req.body ?? {}) as {
-      canonical_model_id?: string; discount_pct?: number; markup_pct?: number;
+      canonical_model_id?: string; discount_pct?: number | null; markup_pct?: number | null;
     };
     if (!canonical_model_id || typeof canonical_model_id !== 'string') {
       reply.code(400).send({ error: 'canonical_model_id_required' });
       return;
     }
-    const isDiscount = discount_pct != null;
-    if (isDiscount === (markup_pct != null) || (isDiscount ? !isValidPct(discount_pct, 100) : !isValidPct(markup_pct))) {
+    const valid = (discount_pct != null || markup_pct != null)
+      && (discount_pct == null || isValidPct(discount_pct, 100))
+      && (markup_pct == null || isValidPct(markup_pct));
+    if (!valid) {
       reply.code(400).send({ error: 'invalid_pct' });
       return;
     }

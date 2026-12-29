@@ -17,7 +17,7 @@ import { config } from '../../config.js';
 import { estimatePromptTokens } from './tokenizer.js';
 import { applyMarkup } from './markup.js';
 import type { MarkupSource } from './special-pricing.js';
-import { chatTokens, priceCall, reserveForCall, type ListPrice, type ListTerms } from './list-pricing.js';
+import { chatTokens, priceCall, reserveForCall, type ListPrice, type PricingContext } from './list-pricing.js';
 import { acquireForEstimatedCost, acquireNominal, settleAfterCall, leaseTtlSeconds, InsufficientCreditsError } from './billing-gate.js';
 import { promoFundedRouter, recordPromoSpend } from './promo-coverage-registry.js';
 import { writeAiUsageRow } from './usage-log.js';
@@ -164,7 +164,7 @@ export interface RouteContext {
   markupSource: MarkupSource;
   /** Set by resolvePricing for token-priced calls; see list-pricing.ts. */
   listPrice?: ListPrice | null;
-  listTerms?: ListTerms | null;
+  discountPct?: PricingContext['discountPct'];
   appId: string | null;
   organizationId: string;
   userId: string;

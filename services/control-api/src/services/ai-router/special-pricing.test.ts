@@ -18,7 +18,7 @@ const LIST = { canonical_model_id: 'm/a', input: '2', cache_read: '0.2', cache_w
 
 /** An org in group 'own' (or in none), with a default group, and a list price for m/a only. */
 function pricingPool(s: {
-  special?: boolean; own?: GroupSetup; shared?: GroupSetup; min?: string | null; list?: object[] | null;
+  special?: boolean; own?: GroupSetup; shared?: GroupSetup; list?: object[] | null;
 }) {
   const groups = Object.entries({ own: s.own, default: s.shared ?? {} }).filter(([, g]) => g) as Array<[string, GroupSetup]>;
   return poolMock((sql) => {
@@ -35,7 +35,7 @@ function pricingPool(s: {
         Object.entries(g.models ?? {}).map(([canonical_model_id, rate]) => ({ group_id, canonical_model_id, ...rate }))) };
     }
     if (sql.includes('FROM model_list_prices')) return s.list === null ? null : { rows: s.list ?? [LIST] };
-    return { rows: [{ min_markup_pct: s.min === undefined ? '10' : s.min }] };
+    return null;
   });
 }
 
@@ -83,9 +83,9 @@ describe('resolveMarkupPct', () => {
     const pool = pricingPool({ own, shared });
     await resolveMarkupPct(pool, 'org-1', 'm/a');
     await resolveMarkupPct(pool, 'org-1', 'm/b');
-    expect(pool.query).toHaveBeenCalledTimes(5); // org + groups + rates + settings + list prices
+    expect(pool.query).toHaveBeenCalledTimes(4); // org + groups + rates + list prices
     await resolveMarkupPct(pool, 'org-2', 'm/a');
-    expect(pool.query).toHaveBeenCalledTimes(6);
+    expect(pool.query).toHaveBeenCalledTimes(5);
   });
 });
 
@@ -101,19 +101,29 @@ describe('resolvePricing: discount off list', () => {
     ["a model markup in the default group turns its default discount off", { shared: { discount: '5', models: rate({ markup_pct: '5' }) } }, 'm/a', null],
     ["a group with only a default markup does not pick up the default group's discount", { own: { markup: '8' }, shared: { discount: '5' } }, 'm/a', null],
     ['off when no discount is set', {}, 'm/a', null],
-    ['off until a minimum markup is set', { own: { discount: '20' }, min: null }, 'm/a', null],
-    ['off for a model with no list price', { own: { discount: '20' } }, 'm/b', null],
-    ['off when a list rate is missing', { own: { discount: '20' }, list: [{ ...LIST, cache_read: null }] }, 'm/a', null],
-    ['off when long-prompt rates are missing', { own: { discount: '20' }, list: [{ ...LIST, long_prompt_threshold: 200000 }] }, 'm/a', null],
     ['off when special pricing is off', { special: false, own: { discount: '20' } }, 'm/a', null],
   ])('%s', async (_name, setup, model, expected) => {
     const r = await resolvePricing(pricingPool(setup), 'org-1', model);
-    expect(r.listTerms).toEqual(expected === null ? null : { discountPct: expected, minMarkupPct: 10 });
+    expect(r.discountPct).toBe(expected);
   });
 
-  it("a group with only a discount uses the default group's markup where there is no list price", async () => {
-    const r = await resolvePricing(pricingPool({ own: { discount: '20' }, shared: { markup: '15' } }), 'org-1', 'm/b');
-    expect(r).toMatchObject({ markupPct: 15, markupSource: 'special', listTerms: null });
+  // The markup is the least a discounted call can cost.
+  it.each<[string, Parameters<typeof pricingPool>[0], number]>([
+    ["the model's own markup", { own: { markup: '8', models: rate({ discount_pct: '30', markup_pct: '5' }) }, shared: { markup: '15' } }, 5],
+    ["the group's default markup", { own: { markup: '8', models: rate({ discount_pct: '30' }) }, shared: { markup: '15' } }, 8],
+    ["the default group's model markup", { own: { models: rate({ discount_pct: '30' }) }, shared: { markup: '15', models: rate({ markup_pct: '12' }) } }, 12],
+    ["the default group's default markup", { own: { models: rate({ discount_pct: '30' }) }, shared: { markup: '15' } }, 15],
+    ['the global markup', { own: { models: rate({ discount_pct: '30' }) } }, GLOBAL],
+  ])('a discounted model keeps %s', async (_name, setup, markupPct) => {
+    expect(await resolvePricing(pricingPool(setup), 'org-1', 'm/a')).toMatchObject({ discountPct: 30, markupPct });
+  });
+
+  it.each([
+    ['there is none', []],
+    ['a rate is missing', [{ ...LIST, cache_read: null }]],
+    ['long-prompt rates are missing', [{ ...LIST, long_prompt_threshold: 200000 }]],
+  ])('has no list price when %s', async (_name, list) => {
+    expect((await resolvePricing(pricingPool({ list }), 'org-1', 'm/a')).listPrice).toBeNull();
   });
 
   it('still returns the list price, for recording, when special pricing is off', async () => {

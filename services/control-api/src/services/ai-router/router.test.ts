@@ -394,7 +394,7 @@ describe('list-priced chat calls', () => {
       platformPool: makePoolStub(), runtimePool: makePoolStub(),
       redis: makeRedis(entry('openrouter'), [{ name: 'openrouter', enabled: true }]),
       adapters: new Map([['openrouter', adapter]]), appId: 'a', userId: 'u', region: 'r',
-      markupPct: 50, markupSource: 'special', listPrice, listTerms: { discountPct: 20, minMarkupPct: 10 },
+      markupPct: 10, markupSource: 'special', listPrice, discountPct: 20,
     } as any, { model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: streaming });
     if (streaming) await new Response((result as any).stream).text();
     await vi.waitFor(() => expect(writeAiUsageRow).toHaveBeenCalled());
@@ -410,7 +410,7 @@ describe('list-priced chat calls', () => {
     expect(row.chargedCreditsUsd).toBeCloseTo(0.736, 9);
   });
 
-  it.each([[false], [true]])('charges cost plus the minimum when that is higher (streaming: %s)', async (streaming) => {
+  it.each([[false], [true]])('charges cost plus markup when that is higher (streaming: %s)', async (streaming) => {
     const row = await run(0.9, streaming);
     expect(row).toMatchObject({ providerCostUsd: 0.9, markupPct: 10, markupSource: 'list_floor' });
     expect(row.chargedCreditsUsd).toBeCloseTo(0.99, 9);

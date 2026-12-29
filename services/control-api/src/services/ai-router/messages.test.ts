@@ -364,7 +364,7 @@ describe('routeMessages (native): real cost and list pricing', () => {
   const listPrice = {
     rates: { input: 3, cacheRead: 0.3, cacheWrite5m: 3.75, cacheWrite1h: 6, output: 15 }, longPrompt: null,
   };
-  const listTerms = { discountPct: 20, minMarkupPct: 10 };
+  const discounted = { discountPct: 20, markupPct: 10, markupSource: 'special' };
 
   async function run(streaming: boolean, pricing: object, realCost: number | null) {
     const { writeAiUsageRow } = await import('./usage-log.js');
@@ -408,19 +408,19 @@ describe('routeMessages (native): real cost and list pricing', () => {
     });
 
     it('charges a list-priced org the discount off list', async () => {
-      const row = await run(streaming, { listTerms }, 0.2);
+      const row = await run(streaming, discounted, 0.2);
       expect(row.markupSource).toBe('list');
       expect(row.chargedCreditsUsd).toBeCloseTo(0.240024, 9);
     });
 
     it('sets the minimum from the real cost', async () => {
-      const row = await run(streaming, { listTerms }, 0.29);
+      const row = await run(streaming, discounted, 0.29);
       expect(row.markupSource).toBe('list_floor');
       expect(row.chargedCreditsUsd).toBeCloseTo(0.319, 9);
     });
 
     it('marks the cost as an estimate when the lookup fails', async () => {
-      const row = await run(streaming, { listTerms }, null);
+      const row = await run(streaming, discounted, null);
       expect(row).toMatchObject({ providerCostUsd: 0.001, costSource: 'catalog', markupSource: 'list' });
     });
   });

@@ -2,8 +2,9 @@
 -- 152: Special-pricing groups, priced off the model maker's list price.
 --
 -- A special_pricing org pays its group's rates, or the default group's when it has
--- none. A rate is a discount off list (needs a row in model_list_prices and
--- special_pricing_settings.min_markup_pct) or a markup on our cost. Resolution order
+-- none. A model can have a discount off list (used when it has a row in
+-- model_list_prices), a markup on our cost, or both. A discounted call never costs
+-- less than our cost plus the markup that applies to the model. Resolution order
 -- is documented on resolvePricing() in services/ai-router/special-pricing.ts.
 --
 -- The default group starts with the markups in special_model_markups, so no price
@@ -34,7 +35,7 @@ CREATE TABLE IF NOT EXISTS special_pricing_group_rates (
   updated_by         uuid NOT NULL,
   updated_at         timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (group_id, canonical_model_id),
-  CHECK (num_nonnulls(discount_pct, markup_pct) = 1)
+  CHECK (num_nonnulls(discount_pct, markup_pct) >= 1)
 );
 
 -- NULL means the default group. No ON DELETE action: a group with orgs in it cannot
@@ -53,14 +54,6 @@ WITH seeded AS (
 INSERT INTO special_pricing_group_rates (group_id, canonical_model_id, markup_pct, updated_by, updated_at)
 SELECT seeded.id, m.canonical_model_id, m.markup_pct, m.updated_by, m.updated_at
   FROM seeded, special_model_markups m;
-
--- Single-row table: the primary key can only be true.
-CREATE TABLE IF NOT EXISTS special_pricing_settings (
-  id             boolean PRIMARY KEY DEFAULT true CHECK (id),
-  min_markup_pct numeric(6,3) CHECK (min_markup_pct >= 0 AND min_markup_pct <= 200),
-  updated_by     uuid NOT NULL,
-  updated_at     timestamptz NOT NULL DEFAULT now()
-);
 
 -- Model makers' published prices, USD per million tokens. A row must be complete:
 -- a model with any unknown rate has no row and is charged cost plus markup.
