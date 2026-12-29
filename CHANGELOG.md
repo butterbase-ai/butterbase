@@ -12,7 +12,7 @@
 
 ### Added
 
-- **AI special pricing**: admins can set a markup per organization and a default markup for all special-pricing organizations. Order: organization rate, per-model rate, default, then `AI_MARKUP_PERCENT`. Apply additive control-plane migration **152** before upgrading control-api.
+- **AI special pricing**: admins can give each special-pricing organization its own per-model markups and its own default, plus a default shared by all of them. Order: the organization's rate for the model, the organization's default, the shared per-model rate, the shared default, then `AI_MARKUP_PERCENT`. Apply additive control-plane migration **152** before upgrading control-api.
 
 - **Office tool details**: opt-in REST `activity_version=2` adds server-issued invocation UUID references and authorized lazy GETs for bounded, sanitized Input/Result previews. Default/version 1 payloads and strict stored events remain unchanged. Final approval resolutions are distinct from pending receipts; old calls are not backfilled. Apply additive control migration **150** before the API, then upgrade customer Office and docs. SDK/CLI/MCP options are unchanged. See [the detail contract](services/docs/src/content/docs/api-reference/office-api.md#input-and-result-previews-activity-version-2).
 

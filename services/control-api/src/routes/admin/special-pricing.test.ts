@@ -164,6 +164,51 @@ describe('/admin/special-pricing', () => {
       if (status === 200) expect(r.json()).toEqual({ default_markup_pct: pct });
     });
 
+  describe('per-org model rates', () => {
+    const URL = '/admin/organizations/org-1/special-pricing/models';
+
+    it('PUT saves the rate for that org and audits', async () => {
+      let saved: unknown[] = [];
+      let event: unknown[] = [];
+      const db = makeControlDbMock((sql, params) => {
+        if (sql.includes('INSERT INTO organization_model_markups')) {
+          saved = params;
+          return { rows: [{ canonical_model_id: params[1], markup_pct: params[2] }] };
+        }
+        if (sql.includes('INSERT INTO billing_events')) event = params;
+        return null;
+      });
+      const app = await makeApp(db);
+      const r = await app.inject({
+        method: 'PUT', url: URL, headers: AUTH, payload: { canonical_model_id: 'a/b', markup_pct: 0 },
+      });
+      expect(r.statusCode).toBe(200);
+      expect(saved).toEqual(['org-1', 'a/b', 0, 'admin-uid']);
+      expect(event[1]).toBe('org-1');
+    });
+
+    it.each([
+      [{ markup_pct: 10 }, 400], [{ canonical_model_id: 'a/b', markup_pct: 201 }, 400],
+      [{ canonical_model_id: 'a/b', markup_pct: null }, 400],
+      [{ canonical_model_id: 'a/b', markup_pct: 10 }, 404], // mock returns no org row
+    ])('PUT %j returns %i', async (payload, status) => {
+      const app = await makeApp(makeControlDbMock(() => null));
+      const r = await app.inject({ method: 'PUT', url: URL, headers: AUTH, payload });
+      expect(r.statusCode).toBe(status);
+    });
+
+    it('DELETE is scoped to the org', async () => {
+      const db = makeControlDbMock((sql, params) =>
+        sql.includes('DELETE FROM organization_model_markups')
+          ? { rows: [], rowCount: params[0] === 'org-1' && params[1] === 'a/b' ? 1 : 0 } : null);
+      const app = await makeApp(db);
+      const hit = await app.inject({ method: 'DELETE', url: `${URL}?model=a%2Fb`, headers: AUTH });
+      expect(hit.statusCode).toBe(204);
+      const miss = await app.inject({ method: 'DELETE', url: `${URL.replace('org-1', 'org-2')}?model=a%2Fb`, headers: AUTH });
+      expect(miss.statusCode).toBe(404);
+    });
+  });
+
   it('PATCH 404s for unknown org', async () => {
     const db = makeControlDbMock((sql) =>
       sql.includes('UPDATE organizations') ? { rows: [], rowCount: 0 } : null);

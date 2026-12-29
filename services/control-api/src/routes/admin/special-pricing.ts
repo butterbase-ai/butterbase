@@ -1,13 +1,24 @@
-// Admin CRUD for the special-customer pricing book, its default rate, and each
-// org's flag and own rate. See services/ai-router/special-pricing.ts for order.
+// Admin CRUD for the shared special-pricing book and default, and for each org's
+// flag, own default and own per-model rates. See services/ai-router/special-pricing.ts for order.
 // The book maps canonical Redis catalog ids (vendor/model — they contain '/',
 // so the id travels in the body / query string, never as a path param) to a
 // replacement markup percentage used instead of the global AI_MARKUP_PERCENT.
 import type { FastifyPluginAsync } from 'fastify';
-import { requireAdmin } from '../../lib/admin-guard.js';
+import { requireAdmin, type AdminUser } from '../../lib/admin-guard.js';
 
 function isValidPct(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 200;
+}
+
+/** Audit an org's per-model rate change; null means the rate was removed. */
+async function recordModelRate(
+  ctrl: any, user: AdminUser, orgId: string, model: string, markupPct: number | null,
+): Promise<void> {
+  await ctrl.query(
+    `INSERT INTO billing_events (user_id, organization_id, event_type, metadata, created_at)
+     VALUES ($1, $2, 'special_pricing_model_rate_set', $3, now())`,
+    [user.id, orgId, JSON.stringify({ canonical_model_id: model, markup_pct: markupPct, admin: user.email })],
+  );
 }
 
 const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
@@ -30,7 +41,7 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
     };
   });
 
-  // Rate for special-pricing orgs when neither the org nor the model has one.
+  // Shared rate for special-pricing orgs when nothing more specific is set.
   // null clears it, which sends those calls back to the global markup.
   fastify.put('/admin/special-pricing/default', { config: { public: true } }, async (req, reply) => {
     const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
@@ -104,7 +115,7 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
     const ctrl = (fastify as any).controlDb;
     const { id } = req.params as { id: string };
     // Each field is optional; an omitted one keeps its value. A null
-    // special_markup_pct clears the org's own rate.
+    // special_markup_pct clears the org's own default.
     const { special_pricing, special_markup_pct } = (req.body ?? {}) as {
       special_pricing?: boolean; special_markup_pct?: number | null;
     };
@@ -144,6 +155,75 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
       ],
     );
     return res.rows[0];
+  });
+
+  // One org's own per-model rates. They win over the org's default and the book.
+  fastify.get('/admin/organizations/:id/special-pricing/models', { config: { public: true } }, async (req, reply) => {
+    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
+    if (!user) return;
+    const ctrl = (fastify as any).controlDb;
+    const { id } = req.params as { id: string };
+    const res = await ctrl.query(
+      `SELECT canonical_model_id, markup_pct::float8 AS markup_pct, updated_by, updated_at
+         FROM organization_model_markups WHERE organization_id = $1 ORDER BY canonical_model_id`,
+      [id],
+    );
+    return { entries: res.rows };
+  });
+
+  fastify.put('/admin/organizations/:id/special-pricing/models', { config: { public: true } }, async (req, reply) => {
+    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
+    if (!user) return;
+    const ctrl = (fastify as any).controlDb;
+    const { id } = req.params as { id: string };
+    const { canonical_model_id, markup_pct } = (req.body ?? {}) as {
+      canonical_model_id?: string; markup_pct?: number;
+    };
+    if (!canonical_model_id || typeof canonical_model_id !== 'string') {
+      reply.code(400).send({ error: 'canonical_model_id_required' });
+      return;
+    }
+    if (!isValidPct(markup_pct)) {
+      reply.code(400).send({ error: 'invalid_markup_pct' });
+      return;
+    }
+    // Selecting from organizations makes an unknown org a 404, not an FK error.
+    const res = await ctrl.query(
+      `INSERT INTO organization_model_markups (organization_id, canonical_model_id, markup_pct, updated_by, updated_at)
+       SELECT id, $2, $3::numeric, $4::uuid, now() FROM organizations WHERE id = $1
+       ON CONFLICT (organization_id, canonical_model_id)
+       DO UPDATE SET markup_pct = EXCLUDED.markup_pct, updated_by = EXCLUDED.updated_by, updated_at = now()
+       RETURNING canonical_model_id, markup_pct::float8 AS markup_pct, updated_by, updated_at`,
+      [id, canonical_model_id, markup_pct, user.id],
+    );
+    if (res.rows.length === 0) {
+      reply.code(404).send({ error: 'organization_not_found' });
+      return;
+    }
+    await recordModelRate(ctrl, user, id, canonical_model_id, markup_pct);
+    return { entry: res.rows[0] };
+  });
+
+  fastify.delete('/admin/organizations/:id/special-pricing/models', { config: { public: true } }, async (req, reply) => {
+    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
+    if (!user) return;
+    const ctrl = (fastify as any).controlDb;
+    const { id } = req.params as { id: string };
+    const { model } = req.query as { model?: string };
+    if (!model) {
+      reply.code(400).send({ error: 'model_required' });
+      return;
+    }
+    const res = await ctrl.query(
+      `DELETE FROM organization_model_markups WHERE organization_id = $1 AND canonical_model_id = $2`,
+      [id, model],
+    );
+    if ((res.rowCount ?? 0) === 0) {
+      reply.code(404).send({ error: 'entry_not_found' });
+      return;
+    }
+    await recordModelRate(ctrl, user, id, model, null);
+    reply.code(204).send();
   });
 };
 
