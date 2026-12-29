@@ -107,7 +107,7 @@ describe('/admin/special-pricing', () => {
     const db = makeControlDbMock((sql, params) => {
       sqls.push(sql);
       if (sql.includes('UPDATE organizations')) {
-        return { rows: [{ id: 'org-1', special_pricing: params[0] }], rowCount: 1 };
+        return { rows: [{ id: 'org-1', special_pricing: params[0], special_markup_pct: null }], rowCount: 1 };
       }
       if (sql.includes('INSERT INTO billing_events')) return { rows: [] };
       return null;
@@ -118,9 +118,51 @@ describe('/admin/special-pricing', () => {
       payload: { special_pricing: true },
     });
     expect(r.statusCode).toBe(200);
-    expect(r.json()).toEqual({ id: 'org-1', special_pricing: true });
+    expect(r.json()).toEqual({ id: 'org-1', special_pricing: true, special_markup_pct: null });
     expect(sqls.some(s => s.includes('INSERT INTO billing_events'))).toBe(true);
   });
+
+  it.each([[12.5], [0], [null]])('PATCH sets only the org rate to %s', async (pct) => {
+    let captured: unknown[] = [];
+    let event: unknown[] = [];
+    const db = makeControlDbMock((sql, params) => {
+      if (sql.includes('UPDATE organizations')) {
+        captured = params;
+        return { rows: [{ id: 'org-1', special_pricing: true, special_markup_pct: pct }] };
+      }
+      if (sql.includes('INSERT INTO billing_events')) event = params;
+      return null;
+    });
+    const app = await makeApp(db);
+    const r = await app.inject({
+      method: 'PATCH', url: '/admin/organizations/org-1/special-pricing', headers: AUTH,
+      payload: { special_markup_pct: pct },
+    });
+    expect(r.statusCode).toBe(200);
+    expect(captured).toEqual([null, true, pct, 'org-1']);
+    expect(event[2]).toBe('special_pricing_rate_set');
+  });
+
+  it.each([[{}], [{ special_pricing: null }], [{ special_markup_pct: 201 }], [{ special_markup_pct: '10' }]])(
+    'PATCH rejects %j', async (payload) => {
+      const app = await makeApp(makeControlDbMock(() => null));
+      const r = await app.inject({
+        method: 'PATCH', url: '/admin/organizations/org-1/special-pricing', headers: AUTH, payload,
+      });
+      expect(r.statusCode).toBe(400);
+    });
+
+  it.each([[15, 200], [0, 200], [null, 200], [-1, 400], [undefined, 400]])(
+    'PUT default %s returns %i', async (pct, status) => {
+      const db = makeControlDbMock((sql, params) =>
+        sql.includes('INSERT INTO special_pricing_settings') ? { rows: [{ default_markup_pct: params[0] }] } : null);
+      const app = await makeApp(db);
+      const r = await app.inject({
+        method: 'PUT', url: '/admin/special-pricing/default', headers: AUTH, payload: { default_markup_pct: pct },
+      });
+      expect(r.statusCode).toBe(status);
+      if (status === 200) expect(r.json()).toEqual({ default_markup_pct: pct });
+    });
 
   it('PATCH 404s for unknown org', async () => {
     const db = makeControlDbMock((sql) =>

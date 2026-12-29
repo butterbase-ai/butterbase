@@ -5,47 +5,72 @@ export type MarkupSource = 'special' | 'global' | 'global_degraded';
 
 const TTL_MS = 60_000;
 
-let bookCache: { at: number; book: Map<string, number> } | null = null;
-const orgFlagCache = new Map<string, { at: number; special: boolean }>();
+interface PricingBook {
+  models: Map<string, number>;
+  /** Rate for special orgs when neither the org nor the model has one. */
+  defaultPct: number | null;
+}
+
+interface OrgPricing {
+  special: boolean;
+  /** This org's own rate, applied to every model. */
+  pct: number | null;
+}
+
+let bookCache: { at: number; book: PricingBook } | null = null;
+const orgCache = new Map<string, { at: number; pricing: OrgPricing }>();
+
+/** pg returns numeric as a string; NULL and garbage both mean "not set". */
+function parsePct(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  const pct = parseFloat(String(raw));
+  return Number.isFinite(pct) ? pct : null;
+}
 
 /** Test hook: reset module-level caches between cases. */
 export function __clearSpecialPricingCache(): void {
   bookCache = null;
-  orgFlagCache.clear();
+  orgCache.clear();
 }
 
-async function loadBook(controlDb: pg.Pool): Promise<Map<string, number>> {
+async function loadBook(controlDb: pg.Pool): Promise<PricingBook> {
   const now = Date.now();
   if (bookCache && now - bookCache.at < TTL_MS) return bookCache.book;
-  const res = await controlDb.query(
-    'SELECT canonical_model_id, markup_pct FROM special_model_markups',
-  );
-  const book = new Map<string, number>();
-  for (const row of res.rows as Array<{ canonical_model_id: string; markup_pct: string }>) {
-    const pct = parseFloat(row.markup_pct);
-    if (Number.isFinite(pct)) book.set(row.canonical_model_id, pct);
+  const [modelRes, settingsRes] = await Promise.all([
+    controlDb.query('SELECT canonical_model_id, markup_pct FROM special_model_markups'),
+    controlDb.query('SELECT default_markup_pct FROM special_pricing_settings'),
+  ]);
+  const models = new Map<string, number>();
+  for (const row of modelRes.rows as Array<{ canonical_model_id: string; markup_pct: string }>) {
+    const pct = parsePct(row.markup_pct);
+    if (pct !== null) models.set(row.canonical_model_id, pct);
   }
+  const book = { models, defaultPct: parsePct(settingsRes.rows[0]?.default_markup_pct) };
   bookCache = { at: now, book };
   return book;
 }
 
-async function isSpecialOrg(controlDb: pg.Pool, orgId: string): Promise<boolean> {
+async function loadOrgPricing(controlDb: pg.Pool, orgId: string): Promise<OrgPricing> {
   const now = Date.now();
-  const hit = orgFlagCache.get(orgId);
-  if (hit && now - hit.at < TTL_MS) return hit.special;
+  const hit = orgCache.get(orgId);
+  if (hit && now - hit.at < TTL_MS) return hit.pricing;
   const res = await controlDb.query(
-    'SELECT special_pricing FROM organizations WHERE id = $1',
+    'SELECT special_pricing, special_markup_pct FROM organizations WHERE id = $1',
     [orgId],
   );
-  const special = res.rows.length > 0 && res.rows[0].special_pricing === true;
-  orgFlagCache.set(orgId, { at: now, special });
-  return special;
+  const pricing = {
+    special: res.rows[0]?.special_pricing === true,
+    pct: parsePct(res.rows[0]?.special_markup_pct),
+  };
+  orgCache.set(orgId, { at: now, pricing });
+  return pricing;
 }
 
 /**
- * Effective markup for one request: the shared special book's percentage when
- * the org is flagged special_pricing AND the canonical model has a book row;
- * otherwise the global AI_MARKUP_PERCENT. Never throws — a control-DB failure
+ * Effective markup for one request. An org flagged special_pricing gets the
+ * first of these that is set: its own rate, the shared book's rate for the
+ * canonical model, the special-pricing default. Everyone else, and special orgs
+ * with none of those, get the global AI_MARKUP_PERCENT. Never throws — a control-DB failure
  * degrades to the global markup so the request proceeds (source
  * 'global_degraded', logged for ops).
  */
@@ -57,12 +82,14 @@ export async function resolveMarkupPct(
   const globalPct = config.aiRouter.markupPct;
   if (!organizationId) return { pct: globalPct, source: 'global' };
   try {
-    if (!(await isSpecialOrg(controlDb, organizationId))) {
-      return { pct: globalPct, source: 'global' };
+    const org = await loadOrgPricing(controlDb, organizationId);
+    if (!org.special) return { pct: globalPct, source: 'global' };
+    let pct = org.pct;
+    if (pct === null) {
+      const book = await loadBook(controlDb);
+      pct = book.models.get(model) ?? book.defaultPct;
     }
-    const book = await loadBook(controlDb);
-    const pct = book.get(model);
-    if (pct === undefined) return { pct: globalPct, source: 'global' };
+    if (pct === null) return { pct: globalPct, source: 'global' };
     return { pct: Math.max(0, Math.min(200, pct)), source: 'special' };
   } catch (err) {
     console.warn(JSON.stringify({

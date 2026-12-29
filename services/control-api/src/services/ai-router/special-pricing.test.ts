@@ -53,13 +53,43 @@ describe('resolveMarkupPct', () => {
     expect(r).toEqual({ pct: GLOBAL, source: 'global' });
   });
 
+  describe('rate order for a special org', () => {
+    function pricing(orgPct: string | null, modelPct: string | null, defaultPct: string | null, special = true) {
+      return poolMock((sql) => {
+        if (sql.includes('FROM organizations')) {
+          return { rows: [{ special_pricing: special, special_markup_pct: orgPct }] };
+        }
+        if (sql.includes('FROM special_model_markups')) {
+          return { rows: modelPct === null ? [] : [{ canonical_model_id: 'm/a', markup_pct: modelPct }] };
+        }
+        return { rows: defaultPct === null ? [] : [{ default_markup_pct: defaultPct }] };
+      });
+    }
+
+    it.each([
+      ['own rate beats model and default', '8.000', '12.000', '15.000', 8],
+      ['own rate of 0 is a rate, not "unset"', '0.000', '12.000', '15.000', 0],
+      ['model rate beats the default', null, '12.000', '15.000', 12],
+      ['default covers unlisted models', null, null, '15.000', 15],
+      ['default of 0 is a rate, not "unset"', null, null, '0.000', 0],
+    ])('%s', async (_name, orgPct, modelPct, defaultPct, expected) => {
+      const r = await resolveMarkupPct(pricing(orgPct, modelPct, defaultPct), 'org-1', 'm/a');
+      expect(r).toEqual({ pct: expected, source: 'special' });
+    });
+
+    it('ignores a saved rate while special pricing is off', async () => {
+      const r = await resolveMarkupPct(pricing('8.000', '12.000', '15.000', false), 'org-1', 'm/a');
+      expect(r).toEqual({ pct: GLOBAL, source: 'global' });
+    });
+  });
+
   it('degrades to global on DB error', async () => {
     const pool = poolMock(() => null);
     const r = await resolveMarkupPct(pool, 'org-1', 'anthropic/claude-haiku-4.5');
     expect(r).toEqual({ pct: GLOBAL, source: 'global_degraded' });
   });
 
-  it('caches org flag and book within TTL (one query each)', async () => {
+  it('caches org pricing and book within TTL', async () => {
     const pool = poolMock((sql) => {
       if (sql.includes('FROM organizations')) return { rows: [{ special_pricing: true }] };
       if (sql.includes('FROM special_model_markups')) {
@@ -70,7 +100,7 @@ describe('resolveMarkupPct', () => {
     await resolveMarkupPct(pool, 'org-1', 'm/a');
     await resolveMarkupPct(pool, 'org-1', 'm/a');
     await resolveMarkupPct(pool, 'org-1', 'm/b');
-    expect(pool.query).toHaveBeenCalledTimes(2); // 1 org + 1 book
+    expect(pool.query).toHaveBeenCalledTimes(3); // org + book + default
   });
 
   it('clamps out-of-range book values into [0, 200]', async () => {

@@ -67,6 +67,7 @@ export interface AdminOrganizationDetail {
     auto_refill_amount_usd: number | null;
     billing_period_start: string | null;
     special_pricing: boolean;
+    special_markup_pct: number | null;
   };
   members: Array<{
     user_id: string;
@@ -263,6 +264,7 @@ const organizationsRoutes: FastifyPluginAsync = async (fastify) => {
               coalesce(o.monthly_allowance_usd, 0)::float8 AS monthly_allowance_usd,
               o.auto_refill_enabled,
               o.special_pricing,
+              o.special_markup_pct::float8 AS special_markup_pct,
               o.auto_refill_amount_usd::float8 AS auto_refill_amount_usd,
               o.auto_refill_last_attempt_at, o.auto_refill_last_failure_reason,
               o.billing_period_start, o.created_at

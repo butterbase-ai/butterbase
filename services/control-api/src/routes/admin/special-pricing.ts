@@ -1,20 +1,55 @@
-// Admin CRUD for the special-customer pricing book + per-org flag toggle.
+// Admin CRUD for the special-customer pricing book, its default rate, and each
+// org's flag and own rate. See services/ai-router/special-pricing.ts for order.
 // The book maps canonical Redis catalog ids (vendor/model — they contain '/',
 // so the id travels in the body / query string, never as a path param) to a
 // replacement markup percentage used instead of the global AI_MARKUP_PERCENT.
 import type { FastifyPluginAsync } from 'fastify';
 import { requireAdmin } from '../../lib/admin-guard.js';
 
+function isValidPct(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 200;
+}
+
 const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get('/admin/special-pricing', { config: { public: true } }, async (req, reply) => {
     const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
     if (!user) return;
     const ctrl = (fastify as any).controlDb;
+    const [res, settingsRes] = await Promise.all([
+      ctrl.query(
+        `SELECT canonical_model_id, markup_pct::float8 AS markup_pct, updated_by, updated_at
+           FROM special_model_markups ORDER BY canonical_model_id`,
+      ),
+      ctrl.query(
+        `SELECT default_markup_pct::float8 AS default_markup_pct FROM special_pricing_settings`,
+      ),
+    ]);
+    return {
+      entries: res.rows,
+      default_markup_pct: settingsRes.rows[0]?.default_markup_pct ?? null,
+    };
+  });
+
+  // Rate for special-pricing orgs when neither the org nor the model has one.
+  // null clears it, which sends those calls back to the global markup.
+  fastify.put('/admin/special-pricing/default', { config: { public: true } }, async (req, reply) => {
+    const user = await requireAdmin(req, reply, (fastify as any).controlDb, (fastify as any).authProvider);
+    if (!user) return;
+    const ctrl = (fastify as any).controlDb;
+    const { default_markup_pct } = (req.body ?? {}) as { default_markup_pct?: number | null };
+    if (default_markup_pct !== null && !isValidPct(default_markup_pct)) {
+      reply.code(400).send({ error: 'invalid_markup_pct' });
+      return;
+    }
     const res = await ctrl.query(
-      `SELECT canonical_model_id, markup_pct::float8 AS markup_pct, updated_by, updated_at
-         FROM special_model_markups ORDER BY canonical_model_id`,
+      `INSERT INTO special_pricing_settings (id, default_markup_pct, updated_by, updated_at)
+       VALUES (true, $1, $2, now())
+       ON CONFLICT (id)
+       DO UPDATE SET default_markup_pct = EXCLUDED.default_markup_pct, updated_by = EXCLUDED.updated_by, updated_at = now()
+       RETURNING default_markup_pct::float8 AS default_markup_pct`,
+      [default_markup_pct, user.id],
     );
-    return { entries: res.rows };
+    return res.rows[0];
   });
 
   fastify.put('/admin/special-pricing', { config: { public: true } }, async (req, reply) => {
@@ -28,7 +63,7 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
       reply.code(400).send({ error: 'canonical_model_id_required' });
       return;
     }
-    if (typeof markup_pct !== 'number' || !Number.isFinite(markup_pct) || markup_pct < 0 || markup_pct > 200) {
+    if (!isValidPct(markup_pct)) {
       reply.code(400).send({ error: 'invalid_markup_pct' });
       return;
     }
@@ -68,16 +103,28 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
     if (!user) return;
     const ctrl = (fastify as any).controlDb;
     const { id } = req.params as { id: string };
-    const { special_pricing } = (req.body ?? {}) as { special_pricing?: boolean };
-    if (typeof special_pricing !== 'boolean') {
+    // Each field is optional; an omitted one keeps its value. A null
+    // special_markup_pct clears the org's own rate.
+    const { special_pricing, special_markup_pct } = (req.body ?? {}) as {
+      special_pricing?: boolean; special_markup_pct?: number | null;
+    };
+    const setsRate = special_markup_pct !== undefined;
+    if (special_pricing === undefined ? !setsRate : typeof special_pricing !== 'boolean') {
       reply.code(400).send({ error: 'special_pricing_required' });
       return;
     }
+    if (setsRate && special_markup_pct !== null && !isValidPct(special_markup_pct)) {
+      reply.code(400).send({ error: 'invalid_markup_pct' });
+      return;
+    }
     const res = await ctrl.query(
-      `UPDATE organizations SET special_pricing = $1, updated_at = now()
-        WHERE id = $2
-       RETURNING id, special_pricing`,
-      [special_pricing, id],
+      `UPDATE organizations
+          SET special_pricing = coalesce($1::boolean, special_pricing),
+              special_markup_pct = CASE WHEN $2::boolean THEN $3::numeric ELSE special_markup_pct END,
+              updated_at = now()
+        WHERE id = $4
+       RETURNING id, special_pricing, special_markup_pct::float8 AS special_markup_pct`,
+      [special_pricing ?? null, setsRate, special_markup_pct ?? null, id],
     );
     if (res.rows.length === 0) {
       reply.code(404).send({ error: 'organization_not_found' });
@@ -86,7 +133,15 @@ const specialPricingRoutes: FastifyPluginAsync = async (fastify) => {
     await ctrl.query(
       `INSERT INTO billing_events (user_id, organization_id, event_type, metadata, created_at)
        VALUES ($1, $2, $3, $4, now())`,
-      [user.id, id, 'special_pricing_toggled', JSON.stringify({ special_pricing, admin: user.email })],
+      [
+        user.id, id,
+        special_pricing === undefined ? 'special_pricing_rate_set' : 'special_pricing_toggled',
+        JSON.stringify({
+          special_pricing: res.rows[0].special_pricing,
+          special_markup_pct: res.rows[0].special_markup_pct,
+          admin: user.email,
+        }),
+      ],
     );
     return res.rows[0];
   });
