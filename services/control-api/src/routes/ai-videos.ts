@@ -419,7 +419,8 @@ export async function pollAndSettleVideoJob(
   let providerCost = poll.providerCostUsd ?? 0;
   // Provenance for migration 051. Starts as whatever the branch above produced:
   // an upstream-reported cost, or $0 pending the catalog fallback below.
-  let costSource: CostSource = poll.providerCostUsd !== undefined ? 'upstream' : 'catalog_unpriced';
+  let costSource: CostSource = poll.providerCostUsd === undefined ? 'catalog_unpriced'
+    : poll.costIsEstimate ? 'catalog' : 'upstream';
   if (poll.providerCostUsd === undefined && poll.status === 'completed') {
     const entry = await readCatalogEntry(ctx.redis, job.model);
     if (entry) {

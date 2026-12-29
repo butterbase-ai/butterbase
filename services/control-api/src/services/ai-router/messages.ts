@@ -17,7 +17,7 @@ import { settleAfterCall, leaseTtlSeconds } from './billing-gate.js';
 import type { LeaseHandle } from './billing-gate.js';
 import { writeAiUsageRow } from './usage-log.js';
 import { classifyCostSource } from './cost-source.js';
-import { applyMarkup } from './markup.js';
+import { anthropicTokens, priceCall, reserveForCall } from './list-pricing.js';
 import { maybeTriggerAutoRefill } from '../auto-refill-service.js';
 
 export interface RouteMessagesResult {
@@ -45,6 +45,35 @@ async function pickFirstNativeAdapter(ctx: RouteContext, canonicalId: string) {
   return null;
 }
 
+async function fetchCost(costFetcher?: () => Promise<number | null>): Promise<number | null> {
+  if (!costFetcher) return null;
+  try { return await costFetcher(); } catch (e) { console.warn('[messages] costFetcher failed:', e); return null; }
+}
+
+/**
+ * Price a native Messages call. The provider's real cost is always recorded, and
+ * it sets the minimum for list-priced calls. Cost-plus-markup calls are still
+ * charged on the catalog estimate, as before, whenever the real cost came from
+ * the post-call lookup: moving everyone to the real cost would change prices.
+ */
+function priceNativeCall(
+  ctx: RouteContext,
+  route: { promptPricePerMtok: number; completionPricePerMtok: number },
+  /** What a cost-plus-markup call is charged on. */
+  billedCostUsd: number,
+  realCostUsd: number | null,
+  rawUsage: unknown,
+) {
+  const tokens = anthropicTokens(rawUsage);
+  const providerCost = realCostUsd ?? billedCostUsd;
+  const listPriced = ctx.listTerms && ctx.listPrice && tokens;
+  return {
+    charge: priceCall(ctx, listPriced ? providerCost : billedCostUsd, tokens),
+    providerCost,
+    costSource: classifyCostSource(realCostUsd, route),
+  };
+}
+
 function wrapNativeAnthropicStreamForSettlement(
   upstream: ReadableStream<Uint8Array>,
   lease: LeaseHandle,
@@ -53,6 +82,7 @@ function wrapNativeAnthropicStreamForSettlement(
   canonicalId: string,
   chosenRouter: string,
   startedAt: number,
+  costFetcher?: () => Promise<number | null>,
 ): ReadableStream<Uint8Array> {
   const decoder = new TextDecoder();
   let inputTokens = 0, outputTokens = 0;
@@ -61,6 +91,7 @@ function wrapNativeAnthropicStreamForSettlement(
   // end-of-stream. Anthropic does not surface a dedicated counter; this is heuristic
   // and included in output_tokens already. Tracked here for observability.
   let thinkingText = '';
+  let rawUsage: Record<string, unknown> = {};
   let lineBuffer = '';
   let settled = false;
 
@@ -68,11 +99,11 @@ function wrapNativeAnthropicStreamForSettlement(
     if (settled) return;
     settled = true;
     try {
-      // This path has no upstream-reported cost at all, so it is always an
-      // estimate against `pricing`.
-      const providerCost = estimateWorstCaseUsd(pricing, inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens);
-      const costSource = classifyCostSource(null, pricing);
-      const chargedCredits = applyMarkup(providerCost, ctx.markupPct);
+      const estimate = estimateWorstCaseUsd(pricing, inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens);
+      const { charge, providerCost, costSource } = priceNativeCall(
+        ctx, pricing, estimate, await fetchCost(costFetcher), { ...rawUsage, output_tokens: outputTokens },
+      );
+      const chargedCredits = charge.usd;
       await settleAfterCall(ctx.platformPool, lease, chargedCredits);
       maybeTriggerAutoRefill({ pool: ctx.platformPool, redis: ctx.redis }, ctx.organizationId)
         .catch(err => console.warn('[messages] auto-refill failed:', err));
@@ -88,7 +119,7 @@ function wrapNativeAnthropicStreamForSettlement(
         promptTokens: inputTokens, completionTokens: outputTokens,
         totalTokens: inputTokens + outputTokens,
         providerCostUsd: providerCost, chargedCreditsUsd: chargedCredits,
-        markupPct: ctx.markupPct, markupSource: ctx.markupSource, costSource, fallbackChain: [], leaseId: lease.leaseId,
+        markupPct: charge.markupPct, markupSource: charge.source, listCostUsd: charge.listCostUsd, costSource, fallbackChain: [], leaseId: lease.leaseId,
         keyType: 'platform', chargedToUser: true,
         cacheReadInputTokens: cacheReadTokens,
         cacheCreationInputTokens: cacheCreateTokens,
@@ -103,8 +134,9 @@ function wrapNativeAnthropicStreamForSettlement(
         chosen_router: chosenRouter,
         provider_cost_usd: providerCost,
         charged_credits_usd: chargedCredits,
-        markup_pct: ctx.markupPct,
-        markup_source: ctx.markupSource,
+        markup_pct: charge.markupPct,
+        markup_source: charge.source,
+        list_cost_usd: charge.listCostUsd,
         latency_ms: Date.now() - startedAt,
         status: 200,
       }));
@@ -132,6 +164,7 @@ function wrapNativeAnthropicStreamForSettlement(
               // Anthropic SSE: message_start carries input_tokens
               if (parsed?.type === 'message_start' && parsed?.message?.usage) {
                 const u = parsed.message.usage;
+                rawUsage = u;
                 inputTokens = u.input_tokens ?? inputTokens;
                 outputTokens = u.output_tokens ?? outputTokens;
                 cacheReadTokens = u.cache_read_input_tokens ?? 0;
@@ -178,7 +211,7 @@ export async function routeMessages(
     const promptTokens = estimatePromptTokens(req.messages as any, stripped);
     const maxTokens = req.max_tokens ?? 4096;
     const worstUsd = estimateWorstCaseUsd(native.router, promptTokens, maxTokens);
-    const reservedUsd = worstUsd * (1 + ctx.markupPct / 100);
+    const reservedUsd = reserveForCall(ctx, worstUsd, promptTokens, maxTokens);
     const lease = await acquireWithAudit(ctx, reservedUsd, leaseTtlSeconds(maxTokens));
 
     const startedAt = Date.now();
@@ -203,6 +236,7 @@ export async function routeMessages(
         stripped,
         native.router.name,
         startedAt,
+        streamResult.costFetcher,
       );
       return { status: streamResult.status, stream: wrappedStream, chosen: native.adapter.name, usage: null };
     }
@@ -227,16 +261,19 @@ export async function routeMessages(
       };
     })();
 
-    const costSource = classifyCostSource(result.providerCostUsd, native.router);
-    const providerCost = result.providerCostUsd
-      ?? estimateWorstCaseUsd(
-        native.router,
-        usage.promptTokens,
-        usage.completionTokens,
-        usage.cache_read_input_tokens ?? 0,
-        usage.cache_creation_input_tokens ?? 0,
-      );
-    const chargedCredits = applyMarkup(providerCost, ctx.markupPct);
+    const estimate = estimateWorstCaseUsd(
+      native.router,
+      usage.promptTokens,
+      usage.completionTokens,
+      usage.cache_read_input_tokens ?? 0,
+      usage.cache_creation_input_tokens ?? 0,
+    );
+    const { charge, providerCost, costSource } = priceNativeCall(
+      ctx, native.router, result.providerCostUsd ?? estimate,
+      result.providerCostUsd ?? await fetchCost(result.costFetcher),
+      (result.body as { usage?: unknown } | undefined)?.usage,
+    );
+    const chargedCredits = charge.usd;
 
     await settleAfterCall(ctx.platformPool, lease, chargedCredits);
     maybeTriggerAutoRefill({ pool: ctx.platformPool, redis: ctx.redis }, ctx.organizationId)
@@ -250,7 +287,7 @@ export async function routeMessages(
       promptTokens: usage.promptTokens, completionTokens: usage.completionTokens,
       totalTokens: usage.promptTokens + usage.completionTokens,
       providerCostUsd: providerCost, chargedCreditsUsd: chargedCredits,
-      markupPct: ctx.markupPct, markupSource: ctx.markupSource, costSource, fallbackChain: [], leaseId: lease.leaseId,
+      markupPct: charge.markupPct, markupSource: charge.source, listCostUsd: charge.listCostUsd, costSource, fallbackChain: [], leaseId: lease.leaseId,
       keyType: 'platform', chargedToUser: true,
       cacheReadInputTokens: usage.cache_read_input_tokens ?? 0,
       cacheCreationInputTokens: usage.cache_creation_input_tokens ?? 0,
@@ -265,8 +302,9 @@ export async function routeMessages(
       chosen_router: native.router.name,
       provider_cost_usd: providerCost,
       charged_credits_usd: chargedCredits,
-      markup_pct: ctx.markupPct,
-      markup_source: ctx.markupSource,
+      markup_pct: charge.markupPct,
+      markup_source: charge.source,
+      list_cost_usd: charge.listCostUsd,
       latency_ms: Date.now() - startedAt,
       status: result.status,
     }));

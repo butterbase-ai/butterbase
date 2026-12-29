@@ -69,6 +69,8 @@ export interface VideoPollResult {
   status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'cancelled' | 'expired';
   unsignedUrls?: string[];
   providerCostUsd?: number;
+  /** providerCostUsd came from our own rate table, not from the provider. */
+  costIsEstimate?: boolean;
   error?: string;
   /** Optional structured upstream rejection details for provider-specific policy. */
   failure?: Record<string, unknown>;

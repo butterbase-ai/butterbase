@@ -357,3 +357,71 @@ describe('routeMessages (native passthrough, streaming, thinking tokens)', () =>
     );
   });
 });
+
+describe('routeMessages (native): real cost and list pricing', () => {
+  // 10 input at $3 + 1M cached at $0.30 = $0.30003 at list, $0.240024 at 20% off. The mocked estimate is $0.001.
+  const usage = { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 1_000_000 };
+  const listPrice = {
+    rates: { input: 3, cacheRead: 0.3, cacheWrite5m: 3.75, cacheWrite1h: 6, output: 15 }, longPrompt: null,
+  };
+  const listTerms = { discountPct: 20, minMarkupPct: 10 };
+
+  async function run(streaming: boolean, pricing: object, realCost: number | null) {
+    const { writeAiUsageRow } = await import('./usage-log.js');
+    vi.mocked(writeAiUsageRow).mockClear();
+    const router = { name: 'provider-secondary', upstreamId: 'x', promptPricePerMtok: 3, completionPricePerMtok: 15, contextLength: 200000 };
+    vi.mocked(readCatalogEntry).mockResolvedValue({ canonicalId: 'anthropic/claude-opus-4.8', routers: [router] } as any);
+    vi.mocked(rankRoutersForModel).mockReturnValue([router] as any);
+    const costFetcher = async () => realCost;
+    const nativeMessages = async () => (streaming
+      ? {
+          status: 200, costFetcher,
+          stream: new Response(
+            `data: ${JSON.stringify({ type: 'message_start', message: { usage } })}\n\n`
+            + `data: ${JSON.stringify({ type: 'message_delta', usage: { output_tokens: 0 } })}\n\n`,
+          ).body,
+        }
+      : { status: 200, body: { usage }, usage: null, providerCostUsd: null, costFetcher });
+    const adapter = {
+      name: 'provider-secondary', capabilities: { supportsNativeMessages: () => true },
+      toUpstreamId: (id: string) => id, nativeMessages,
+    };
+    const result = await routeMessages(
+      {
+        adapters: new Map([['provider-secondary', adapter]]), redis: {}, platformPool: {}, runtimePool: {},
+        markupPct: 20, markupSource: 'global', listPrice, appId: 'a', userId: 'u', region: 'r', ...pricing,
+      } as any,
+      { model: 'anthropic/claude-opus-4.8', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }], stream: streaming },
+      { anthropicVersion: '2023-06-01' },
+    );
+    if (result.stream) await new Response(result.stream).text();
+    await vi.waitFor(() => expect(writeAiUsageRow).toHaveBeenCalled());
+    return vi.mocked(writeAiUsageRow).mock.calls[0][1];
+  }
+
+  describe.each([[false], [true]])('streaming: %s', (streaming) => {
+    it('records the real cost without changing what a cost-plus-markup org pays', async () => {
+      const row = await run(streaming, {}, 0.2);
+      expect(row).toMatchObject({ providerCostUsd: 0.2, costSource: 'upstream', markupSource: 'global' });
+      expect(row.chargedCreditsUsd).toBeCloseTo(0.0012, 9);
+      expect(row.listCostUsd).toBeCloseTo(0.30003, 9);
+    });
+
+    it('charges a list-priced org the discount off list', async () => {
+      const row = await run(streaming, { listTerms }, 0.2);
+      expect(row.markupSource).toBe('list');
+      expect(row.chargedCreditsUsd).toBeCloseTo(0.240024, 9);
+    });
+
+    it('sets the minimum from the real cost', async () => {
+      const row = await run(streaming, { listTerms }, 0.29);
+      expect(row.markupSource).toBe('list_floor');
+      expect(row.chargedCreditsUsd).toBeCloseTo(0.319, 9);
+    });
+
+    it('marks the cost as an estimate when the lookup fails', async () => {
+      const row = await run(streaming, { listTerms }, null);
+      expect(row).toMatchObject({ providerCostUsd: 0.001, costSource: 'catalog', markupSource: 'list' });
+    });
+  });
+});

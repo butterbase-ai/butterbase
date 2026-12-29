@@ -17,8 +17,11 @@ export interface AiUsageRow {
   totalTokens: number;
   providerCostUsd: number;
   chargedCreditsUsd: number;
-  markupPct: number;
+  /** Null when the charge came from a list price rather than a markup. */
+  markupPct: number | null;
   markupSource: string;
+  /** The call at the model maker's list price; null or absent when we have none. */
+  listCostUsd?: number | null;
   /**
    * Provenance of providerCostUsd. Required, not optional: a wrong value here
    * is invisible, so every writer must state which case it is in rather than
@@ -53,8 +56,8 @@ export async function writeAiUsageRow(runtimePool: pg.Pool, row: AiUsageRow): Pr
        cost_usd, key_type, charged_to_user, request_metadata,
        router, provider_cost_usd, charged_credits_usd, markup_pct, fallback_chain, lease_id,
        cache_read_input_tokens, cache_creation_input_tokens, reasoning_tokens, organization_id, markup_source,
-       cost_source, modality
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
+       cost_source, modality, list_cost_usd
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
     [
       row.appId,
       row.userId,
@@ -80,6 +83,7 @@ export async function writeAiUsageRow(runtimePool: pg.Pool, row: AiUsageRow): Pr
       row.markupSource,
       row.costSource,
       row.modality ?? null,
+      row.listCostUsd ?? null,
     ]
   );
 
