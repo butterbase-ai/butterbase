@@ -764,6 +764,14 @@ try {
 }
 try {
   // @ts-expect-error — overlay path resolved at runtime
+  const overlay = await import('../../../cloud-overlays/dist/cloud-overlays/billing/special-pricing/routes.js');
+  await app.register(overlay.default);
+} catch (err) {
+  // OSS mode (overlay not built) is expected and must not throw.
+  console.warn('[control-api] special-pricing overlay routes not registered:', err);
+}
+try {
+  // @ts-expect-error — overlay path resolved at runtime
   const overlay = await import('../../../cloud-overlays/dist/cloud-overlays/app-copy/routes.js');
   await app.register(overlay.default ?? overlay.appCopyRoutes);
 } catch (err) {
