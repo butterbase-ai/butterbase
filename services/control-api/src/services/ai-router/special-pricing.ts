@@ -3,11 +3,7 @@ import { config } from '../../config.js';
 
 export type MarkupSource = 'special' | 'global' | 'global_degraded';
 
-/**
- * Lets a deployment decide special_pricing markups itself instead of using the
- * shared special_model_markups book. Called only for organizations flagged
- * special_pricing. Null means the global markup; throwing degrades to it.
- */
+/** Overlay hook: when set, called instead of the shared special_model_markups book. */
 export type MarkupResolver = (
   controlDb: pg.Pool,
   organizationId: string,
@@ -16,8 +12,9 @@ export type MarkupResolver = (
 
 let markupResolver: MarkupResolver | null = null;
 
-export function setMarkupResolver(resolver: MarkupResolver | null): void {
-  markupResolver = resolver;
+/** Register an overlay-provided resolver; replaces the default book lookup. Pass null to unregister. */
+export function setMarkupResolver(fn: MarkupResolver | null): void {
+  markupResolver = fn;
 }
 
 const TTL_MS = 60_000;
@@ -29,6 +26,7 @@ const orgFlagCache = new Map<string, { at: number; special: boolean }>();
 export function __clearSpecialPricingCache(): void {
   bookCache = null;
   orgFlagCache.clear();
+  markupResolver = null;
 }
 
 async function loadBook(controlDb: pg.Pool): Promise<Map<string, number>> {
@@ -68,8 +66,7 @@ async function isSpecialOrg(controlDb: pg.Pool, orgId: string): Promise<boolean>
 /**
  * Effective markup for one request: the shared special book's percentage when
  * the org is flagged special_pricing AND the canonical model has a book row;
- * otherwise the global AI_MARKUP_PERCENT. A registered MarkupResolver replaces
- * the book. Never throws — a control-DB failure
+ * otherwise the global AI_MARKUP_PERCENT. Never throws — a control-DB failure
  * degrades to the global markup so the request proceeds (source
  * 'global_degraded', logged for ops).
  */
@@ -84,10 +81,14 @@ export async function resolveMarkupPct(
     if (!(await isSpecialOrg(controlDb, organizationId))) {
       return { pct: globalPct, source: 'global' };
     }
-    const pct = markupResolver
-      ? await markupResolver(controlDb, organizationId, model)
-      : (await loadBook(controlDb)).get(model);
-    if (pct == null) return { pct: globalPct, source: 'global' };
+    if (markupResolver) {
+      const pct = await markupResolver(controlDb, organizationId, model);
+      if (pct !== null) return { pct: Math.max(0, Math.min(200, pct)), source: 'special' };
+      return { pct: globalPct, source: 'global' };
+    }
+    const book = await loadBook(controlDb);
+    const pct = book.get(model);
+    if (pct === undefined) return { pct: globalPct, source: 'global' };
     return { pct: Math.max(0, Math.min(200, pct)), source: 'special' };
   } catch (err) {
     console.warn(JSON.stringify({

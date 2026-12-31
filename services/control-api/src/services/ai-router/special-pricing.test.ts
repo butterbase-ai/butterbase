@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resolveMarkupPct, setMarkupResolver, __clearSpecialPricingCache } from './special-pricing.js';
 import { config } from '../../config.js';
 
@@ -84,41 +84,81 @@ describe('resolveMarkupPct', () => {
     const r = await resolveMarkupPct(pool, 'org-1', 'm/a');
     expect(r.pct).toBe(200);
   });
+});
+
+describe('setMarkupResolver', () => {
+  function specialPool() {
+    return poolMock((sql) =>
+      sql.includes('FROM organizations') ? { rows: [{ special_pricing: true }] } : { rows: [] });
+  }
+
+  it('calls the registered resolver instead of the book', async () => {
+    const resolver = vi.fn().mockResolvedValue(15);
+    setMarkupResolver(resolver);
+    const pool = specialPool();
+    const r = await resolveMarkupPct(pool, 'org-1', 'm/a');
+    expect(r).toEqual({ pct: 15, source: 'special' });
+    expect(resolver).toHaveBeenCalledWith(pool, 'org-1', 'm/a');
+    expect(pool.query).not.toHaveBeenCalledWith(expect.stringContaining('special_model_markups'), expect.anything());
+  });
+
+  it('clamps resolver pct into [0, 200]', async () => {
+    setMarkupResolver(vi.fn().mockResolvedValue(999));
+    const r = await resolveMarkupPct(specialPool(), 'org-1', 'm/a');
+    expect(r.pct).toBe(200);
+  });
+
+  it('returns global when resolver returns null (org has no group rate)', async () => {
+    setMarkupResolver(vi.fn().mockResolvedValue(null));
+    const pool = specialPool();
+    const r = await resolveMarkupPct(pool, 'org-1', 'm/a');
+    expect(r).toEqual({ pct: config.aiRouter.markupPct, source: 'global' });
+  });
+
+  it('degrades to global when resolver throws', async () => {
+    setMarkupResolver(vi.fn().mockRejectedValue(new Error('resolver down')));
+    const r = await resolveMarkupPct(specialPool(), 'org-1', 'm/a');
+    expect(r).toEqual({ pct: config.aiRouter.markupPct, source: 'global_degraded' });
+  });
+
+  it('falls back to book after setMarkupResolver(null)', async () => {
+    setMarkupResolver(vi.fn().mockResolvedValue(99));
+    setMarkupResolver(null);
+    const pool = poolMock((sql) => {
+      if (sql.includes('FROM organizations')) return { rows: [{ special_pricing: true }] };
+      if (sql.includes('FROM special_model_markups')) {
+        return { rows: [{ canonical_model_id: 'm/a', markup_pct: '7' }] };
+      }
+      return { rows: [] };
+    });
+    const r = await resolveMarkupPct(pool, 'org-1', 'm/a');
+    expect(r).toEqual({ pct: 7, source: 'special' });
+  });
+
+  it('resolver is not called for non-special orgs', async () => {
+    const resolver = vi.fn().mockResolvedValue(50);
+    setMarkupResolver(resolver);
+    const pool = poolMock((sql) =>
+      sql.includes('FROM organizations') ? { rows: [{ special_pricing: false }] } : { rows: [] });
+    const r = await resolveMarkupPct(pool, 'org-1', 'm/a');
+    expect(r.source).toBe('global');
+    expect(resolver).not.toHaveBeenCalled();
+  });
 
   it('keeps the last known org flag when reloading it fails', async () => {
     vi.useFakeTimers();
-    let down = false;
-    const pool = poolMock((sql) => {
-      if (sql.includes('FROM organizations')) return down ? null : { rows: [{ special_pricing: false }] };
-      return { rows: [] };
-    });
-    await resolveMarkupPct(pool, 'org-1', 'm/a');
-    vi.advanceTimersByTime(61_000);
-    down = true;
-    expect((await resolveMarkupPct(pool, 'org-1', 'm/a')).source).toBe('global');
-    vi.useRealTimers();
-  });
-
-  describe('with a registered MarkupResolver', () => {
-    afterEach(() => setMarkupResolver(null));
-    const orgPool = (special: boolean) => poolMock((sql) =>
-      sql.includes('FROM organizations') ? { rows: [{ special_pricing: special }] } : null); // reading the book throws
-
-    it.each([
-      ['uses its markup', async () => 7, { pct: 7, source: 'special' }],
-      ['uses a markup of 0', async () => 0, { pct: 0, source: 'special' }],
-      ['null means global', async () => null, { pct: GLOBAL, source: 'global' }],
-      ['degrades to global when it throws', async () => { throw new Error('boom'); }, { pct: GLOBAL, source: 'global_degraded' }],
-    ])('%s', async (_name, resolver, expected) => {
-      setMarkupResolver(resolver);
-      expect(await resolveMarkupPct(orgPool(true), 'org-1', 'm/a')).toEqual(expected);
-    });
-
-    it('is not called for a non-special org', async () => {
-      const resolver = vi.fn(async () => 7);
-      setMarkupResolver(resolver);
-      expect(await resolveMarkupPct(orgPool(false), 'org-1', 'm/a')).toEqual({ pct: GLOBAL, source: 'global' });
-      expect(resolver).not.toHaveBeenCalled();
-    });
+    try {
+      let down = false;
+      const pool = poolMock((sql) => {
+        if (sql.includes('FROM organizations')) return down ? null : { rows: [{ special_pricing: false }] };
+        return { rows: [] };
+      });
+      await resolveMarkupPct(pool, 'org-1', 'm/a');
+      vi.advanceTimersByTime(61_000);
+      down = true;
+      expect((await resolveMarkupPct(pool, 'org-1', 'm/a')).source).toBe('global');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
