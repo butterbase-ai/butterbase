@@ -144,4 +144,21 @@ describe('setMarkupResolver', () => {
     expect(r.source).toBe('global');
     expect(resolver).not.toHaveBeenCalled();
   });
+
+  it('keeps the last known org flag when reloading it fails', async () => {
+    vi.useFakeTimers();
+    try {
+      let down = false;
+      const pool = poolMock((sql) => {
+        if (sql.includes('FROM organizations')) return down ? null : { rows: [{ special_pricing: false }] };
+        return { rows: [] };
+      });
+      await resolveMarkupPct(pool, 'org-1', 'm/a');
+      vi.advanceTimersByTime(61_000);
+      down = true;
+      expect((await resolveMarkupPct(pool, 'org-1', 'm/a')).source).toBe('global');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

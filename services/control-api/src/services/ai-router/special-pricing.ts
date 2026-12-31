@@ -48,10 +48,16 @@ async function isSpecialOrg(controlDb: pg.Pool, orgId: string): Promise<boolean>
   const now = Date.now();
   const hit = orgFlagCache.get(orgId);
   if (hit && now - hit.at < TTL_MS) return hit.special;
-  const res = await controlDb.query(
-    'SELECT special_pricing FROM organizations WHERE id = $1',
-    [orgId],
-  );
+  let res;
+  try {
+    res = await controlDb.query(
+      'SELECT special_pricing FROM organizations WHERE id = $1',
+      [orgId],
+    );
+  } catch (err) {
+    if (hit) return hit.special; // last known: a DB blip must not change an org's price
+    throw err;
+  }
   const special = res.rows.length > 0 && res.rows[0].special_pricing === true;
   orgFlagCache.set(orgId, { at: now, special });
   return special;
