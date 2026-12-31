@@ -3,6 +3,20 @@ import { config } from '../../config.js';
 
 export type MarkupSource = 'special' | 'global' | 'global_degraded';
 
+/** Overlay hook: when set, called instead of the shared special_model_markups book. */
+export type MarkupResolver = (
+  controlDb: pg.Pool,
+  organizationId: string,
+  model: string,
+) => Promise<number | null>;
+
+let markupResolver: MarkupResolver | null = null;
+
+/** Register an overlay-provided resolver; replaces the default book lookup. Pass null to unregister. */
+export function setMarkupResolver(fn: MarkupResolver | null): void {
+  markupResolver = fn;
+}
+
 const TTL_MS = 60_000;
 
 let bookCache: { at: number; book: Map<string, number> } | null = null;
@@ -12,6 +26,7 @@ const orgFlagCache = new Map<string, { at: number; special: boolean }>();
 export function __clearSpecialPricingCache(): void {
   bookCache = null;
   orgFlagCache.clear();
+  markupResolver = null;
 }
 
 async function loadBook(controlDb: pg.Pool): Promise<Map<string, number>> {
@@ -58,6 +73,11 @@ export async function resolveMarkupPct(
   if (!organizationId) return { pct: globalPct, source: 'global' };
   try {
     if (!(await isSpecialOrg(controlDb, organizationId))) {
+      return { pct: globalPct, source: 'global' };
+    }
+    if (markupResolver) {
+      const pct = await markupResolver(controlDb, organizationId, model);
+      if (pct !== null) return { pct: Math.max(0, Math.min(200, pct)), source: 'special' };
       return { pct: globalPct, source: 'global' };
     }
     const book = await loadBook(controlDb);
