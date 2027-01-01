@@ -1594,6 +1594,51 @@ export async function adminRoutes(app: FastifyInstance) {
     };
   });
 
+  // ───── GET /admin/ai-usage/users/:id/calls ─────
+  // Query params: limit (default 500, max 5000), from, to (ISO dates)
+  // Returns: one row per logged AI call for the user, newest first, with the
+  // amount charged (charged_credits_usd) alongside provider cost and markup.
+  app.get('/admin/ai-usage/users/:id/calls', { config: { public: true } }, async (request, reply) => {
+    if (!(await checkAdmin(request, reply))) return;
+
+    const { id } = request.params as { id: string };
+    const q = request.query as { limit?: string; from?: string; to?: string };
+    const limit = parseIntParam(q.limit, 500, 5000);
+
+    const conditions = ['user_id = $1'];
+    const params: unknown[] = [id];
+    if (q.from) { params.push(q.from); conditions.push(`created_at >= $${params.length}`); }
+    if (q.to) { params.push(q.to); conditions.push(`created_at < ($${params.length}::date + interval '1 day')`); }
+    params.push(limit);
+
+    // ai_usage_logs is per-region; each region returns its newest `limit`
+    // rows, then we merge, sort and trim to `limit` overall.
+    const rows = await fanOutQuery<Record<string, any>>(
+      `SELECT id, created_at, app_id, organization_id, model, router, modality,
+              prompt_tokens, completion_tokens, total_tokens,
+              cache_read_input_tokens, cache_creation_input_tokens, reasoning_tokens,
+              charged_credits_usd, provider_cost_usd, markup_pct, markup_source,
+              cost_source, charged_to_user, key_type
+       FROM ai_usage_logs
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY created_at DESC
+       LIMIT $${params.length}`,
+      params
+    );
+
+    const calls = rows
+      .map((r): Record<string, any> => ({
+        ...r,
+        charged_credits_usd: r.charged_credits_usd == null ? null : parseFloat(r.charged_credits_usd),
+        provider_cost_usd: r.provider_cost_usd == null ? null : parseFloat(r.provider_cost_usd),
+        markup_pct: r.markup_pct == null ? null : parseFloat(r.markup_pct),
+      }))
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+      .slice(0, limit);
+
+    return { userId: id, count: calls.length, calls };
+  });
+
   // ───── GET /admin/ai-usage/apps/:id ─────
   // Returns: AI usage detail for a specific app
   app.get('/admin/ai-usage/apps/:id', { config: { public: true } }, async (request, reply) => {
