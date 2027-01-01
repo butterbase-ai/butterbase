@@ -143,6 +143,40 @@ describeDb('grantLease — floor semantics', () => {
     expect(b.topup).toBeCloseTo(3, 4);           // remaining 2 came from topup
   });
 
+  // A request's prompt cost is known before the call. Admitting a ~$1.20
+  // large-context call on a $0.30 balance is how an org at floor 0 settled
+  // dollars below it, so admission must cover the known cost.
+  it('refuses when the balance cannot cover the request\'s known cost above the floor', async () => {
+    await setBalance(0, 0.3, 0);
+    const res = await grantLease(pool, {
+      userId, organizationId: orgId, region: 'us-east-1',
+      amountUsd: 0.0001, ttlSeconds: 60, allowFloor: true, admitHeadroomUsd: 1.2,
+    });
+    expect(res.leaseId).toBeNull();
+    expect(res.balanceUsd).toBeCloseTo(0.3, 4);
+    expect((await balances()).topup).toBeCloseTo(0.3, 4); // nothing debited
+  });
+
+  it('admits when the balance covers the known cost, and still holds only the nominal amount', async () => {
+    await setBalance(0, 1.2, 0);
+    const res = await grantLease(pool, {
+      userId, organizationId: orgId, region: 'us-east-1',
+      amountUsd: 0.0001, ttlSeconds: 60, allowFloor: true, admitHeadroomUsd: 1.2,
+    });
+    expect(res.leaseId).not.toBeNull();
+    expect(res.amountGranted).toBeCloseTo(0.0001, 4);
+    expect((await balances()).topup).toBeCloseTo(1.1999, 4);
+  });
+
+  it('ignores admitHeadroomUsd on the legacy path', async () => {
+    await setBalance(0, 0.5, 0);
+    const res = await grantLease(pool, {
+      userId, organizationId: orgId, region: 'us-east-1',
+      amountUsd: 3, ttlSeconds: 60, admitHeadroomUsd: 100,
+    });
+    expect(res.amountGranted).toBeCloseTo(0.5, 4);
+  });
+
   it('legacy path (allowFloor absent) still partial-grants', async () => {
     await setBalance(0, 0.5, -25);
     const res = await grantLease(pool, {

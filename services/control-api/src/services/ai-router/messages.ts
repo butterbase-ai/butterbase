@@ -179,7 +179,9 @@ export async function routeMessages(
     const maxTokens = req.max_tokens ?? 4096;
     const worstUsd = estimateWorstCaseUsd(native.router, promptTokens, maxTokens);
     const reservedUsd = worstUsd * (1 + ctx.markupPct / 100);
-    const lease = await acquireWithAudit(ctx, reservedUsd, leaseTtlSeconds(maxTokens));
+    // Prompt cost is known before the call; completion cost is not.
+    const knownCostUsd = estimateWorstCaseUsd(native.router, promptTokens, 0) * (1 + ctx.markupPct / 100);
+    const lease = await acquireWithAudit(ctx, reservedUsd, leaseTtlSeconds(maxTokens), knownCostUsd);
 
     const startedAt = Date.now();
 

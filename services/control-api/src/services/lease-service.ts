@@ -16,6 +16,14 @@ export interface GrantArgs {
    *  FULL amount rather than partial-granting down to the balance. Overdraft
    *  lands in credits_usd, which may go negative. */
   allowFloor?: boolean;
+  /** Reserve-small only (ignored unless `allowFloor`): how much of the
+   *  request's cost is already known before the call — e.g. its prompt tokens
+   *  priced at the input rate, or a fixed per-image/per-video price. Admission
+   *  then requires `balance - admitHeadroomUsd >= floor`, so the call that
+   *  exhausts an org can overshoot the floor by at most its *unknown* portion
+   *  (completion tokens) instead of its whole cost. Nothing is held for it:
+   *  the lease stays nominal, so expiry/reclaim semantics are unchanged. */
+  admitHeadroomUsd?: number;
   /** Optional durable caller identity. Replays never debit twice. */
   reservationId?: string;
 }
@@ -195,6 +203,7 @@ export async function grantLease(platformPool: pg.Pool, args: GrantArgs): Promis
     const monthly = parseFloat(u.rows[0].monthly_allowance_usd);
     const { balanceUsd: totalAvailable, floorUsd: floor } = parseCreditState(u.rows[0]);
     const expires = new Date(Date.now() + args.ttlSeconds * 1000);
+    const headroom = args.allowFloor ? roundUsd(Math.max(0, args.admitHeadroomUsd ?? 0)) : 0;
 
     if (args.reservationId) {
       const existing = await client.query<{ lease_id: string; organization_id: string; user_id: string; region: string; amount_usd: string; expires_at: Date; status: string }>(
@@ -204,7 +213,7 @@ export async function grantLease(platformPool: pg.Pool, args: GrantArgs): Promis
         if (row.organization_id !== organizationId || row.user_id !== args.userId || row.region !== args.region || Number(row.amount_usd) !== requested) throw new Error('Reservation identity mismatch');
         if (row.status !== 'active' || row.expires_at <= new Date()) throw new Error('Reservation is no longer active');
         // Reauthorization on replay excludes this reservation's own draw.
-        if (args.allowFloor && totalAvailable + Number(row.amount_usd) < floor) {
+        if (args.allowFloor && totalAvailable + Number(row.amount_usd) - headroom < floor) {
           await client.query('COMMIT');
           return { leaseId: null, amountGranted: 0, expiresAt: row.expires_at, balanceUsd: totalAvailable, floorUsd: floor };
         }
@@ -215,8 +224,9 @@ export async function grantLease(platformPool: pg.Pool, args: GrantArgs): Promis
 
     let granted: number;
     if (args.allowFloor) {
-      // Admission is the floor check; the amount is then granted in full.
-      if (totalAvailable < floor) {
+      // Admission is the floor check (less the request's known cost); the
+      // amount is then granted in full.
+      if (totalAvailable - headroom < floor) {
         await client.query('COMMIT');
         return { leaseId: null, amountGranted: 0, expiresAt: expires, balanceUsd: totalAvailable, floorUsd: floor };
       }

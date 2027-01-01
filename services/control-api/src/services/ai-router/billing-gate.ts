@@ -51,6 +51,12 @@ export function insufficientCreditsFields(error: InsufficientCreditsError): {
  * Reserve a nominal amount and admit on the org's credit floor. The reservation
  * is deliberately not an estimate — the true cost is charged at settle, which
  * may debit beyond this. See the reserve-small design spec.
+ *
+ * `knownCostUsd` is the part of this call's charge that is certain before it
+ * runs (prompt tokens at the input rate, or a fixed media price). Admission
+ * requires the balance to cover it on top of the floor, so one large request
+ * cannot be admitted on a near-zero balance and then settle dollars below the
+ * floor. It is NOT held — the lease stays nominal.
  */
 export async function acquireNominal(
   platformPool: pg.Pool,
@@ -58,6 +64,7 @@ export async function acquireNominal(
   organizationId: string,
   region: string,
   ttlSeconds: number,
+  knownCostUsd: number = 0,
 ): Promise<LeaseHandle> {
   const res = await grantLease(platformPool, {
     userId,
@@ -66,6 +73,7 @@ export async function acquireNominal(
     amountUsd: MIN_LEASE_USD,
     ttlSeconds,
     allowFloor: true,
+    admitHeadroomUsd: knownCostUsd,
   });
   if (!res.leaseId) {
     throw new InsufficientCreditsError({ balanceUsd: res.balanceUsd, floorUsd: res.floorUsd });
