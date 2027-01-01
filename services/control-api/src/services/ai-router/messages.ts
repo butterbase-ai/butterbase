@@ -19,6 +19,7 @@ import { writeAiUsageRow } from './usage-log.js';
 import { classifyCostSource } from './cost-source.js';
 import { applyMarkup } from './markup.js';
 import { maybeTriggerAutoRefill } from '../auto-refill-service.js';
+import { rewriteSseCost, chargedUsage, withChargedCost } from './charged-cost.js';
 
 export interface RouteMessagesResult {
   status: number;
@@ -54,19 +55,19 @@ function wrapNativeAnthropicStreamForSettlement(
   chosenRouter: string,
   startedAt: number,
 ): ReadableStream<Uint8Array> {
-  const decoder = new TextDecoder();
   let inputTokens = 0, outputTokens = 0;
   let cacheReadTokens = 0, cacheCreateTokens = 0;
   // reasoningTokens: accumulated from thinking_delta SSE events and tokenized at
   // end-of-stream. Anthropic does not surface a dedicated counter; this is heuristic
   // and included in output_tokens already. Tracked here for observability.
   let thinkingText = '';
-  let lineBuffer = '';
-  let settled = false;
+  let settled: Promise<number | null> | null = null;
 
-  const settle = async () => {
-    if (settled) return;
-    settled = true;
+  const settle = (): Promise<number | null> => {
+    settled ??= doSettle();
+    return settled;
+  };
+  const doSettle = async (): Promise<number | null> => {
     try {
       // This path has no upstream-reported cost at all, so it is always an
       // estimate against `pricing`.
@@ -108,52 +109,43 @@ function wrapNativeAnthropicStreamForSettlement(
         latency_ms: Date.now() - startedAt,
         status: 200,
       }));
+      return chargedCredits;
     } catch (e) {
       console.error('[messages] stream settle failed (non-fatal):', e);
+      return null;
     }
   };
 
-  return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const reader = upstream.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) { await settle(); controller.close(); return; }
-          lineBuffer += decoder.decode(value, { stream: true });
-          const parts = lineBuffer.split('\n');
-          lineBuffer = parts.pop() ?? '';
-          for (const line of parts) {
-            if (!line.startsWith('data: ')) continue;
-            const data = line.slice(6).trim();
-            if (!data) continue;
-            try {
-              const parsed = JSON.parse(data) as any;
-              // Anthropic SSE: message_start carries input_tokens
-              if (parsed?.type === 'message_start' && parsed?.message?.usage) {
-                const u = parsed.message.usage;
-                inputTokens = u.input_tokens ?? inputTokens;
-                outputTokens = u.output_tokens ?? outputTokens;
-                cacheReadTokens = u.cache_read_input_tokens ?? 0;
-                cacheCreateTokens = u.cache_creation_input_tokens ?? 0;
-              }
-              // Anthropic SSE: message_delta carries output_tokens (final count)
-              if (parsed?.type === 'message_delta' && parsed?.usage) {
-                outputTokens = parsed.usage.output_tokens ?? outputTokens;
-              }
-              // Anthropic SSE: content_block_delta with thinking_delta accumulates thinking text
-              if (parsed?.type === 'content_block_delta' && parsed?.delta?.type === 'thinking_delta') {
-                thinkingText += parsed.delta.thinking ?? '';
-              }
-            } catch { /* ignore non-JSON */ }
-          }
-          controller.enqueue(value);
-        }
-      } catch (err) {
-        controller.error(err);
-        await settle();
+  return rewriteSseCost(upstream, {
+    observe: (parsed: any) => {
+      // Anthropic SSE: message_start carries input_tokens
+      if (parsed?.type === 'message_start' && parsed?.message?.usage) {
+        const u = parsed.message.usage;
+        inputTokens = u.input_tokens ?? inputTokens;
+        outputTokens = u.output_tokens ?? outputTokens;
+        cacheReadTokens = u.cache_read_input_tokens ?? 0;
+        cacheCreateTokens = u.cache_creation_input_tokens ?? 0;
+      }
+      // Anthropic SSE: message_delta carries output_tokens (final count)
+      if (parsed?.type === 'message_delta' && parsed?.usage) {
+        outputTokens = parsed.usage.output_tokens ?? outputTokens;
+      }
+      // Anthropic SSE: content_block_delta with thinking_delta accumulates thinking text
+      if (parsed?.type === 'content_block_delta' && parsed?.delta?.type === 'thinking_delta') {
+        thinkingText += parsed.delta.thinking ?? '';
       }
     },
+    // The final usage lives on message_delta; it reports our charged cost.
+    isCostCarrier: (json: any) => json?.type === 'message_delta' && typeof json.usage === 'object' && json.usage !== null,
+    isTerminal: (_data, json: any) => json?.type === 'message_stop',
+    applyCost: (json: any, charged: number | null) => ({ ...json, usage: chargedUsage(json.usage, charged) }),
+    // message_delta may repeat and its usage is cumulative, so sending the last one again is safe.
+    closingEvent: (json: any, charged: number) => ({ ...json, usage: chargedUsage(json.usage, charged) }),
+    // message_start nests a usage object too; upstream cost must not leak there either.
+    stripCost: (json: any) => (json?.type === 'message_start' && json.message?.usage
+      ? { ...json, message: { ...json.message, usage: chargedUsage(json.message.usage, null) } }
+      : json),
+    settle,
   });
 }
 
@@ -271,7 +263,7 @@ export async function routeMessages(
       status: result.status,
     }));
 
-    return { status: result.status, body: result.body, chosen: native.adapter.name, usage };
+    return { status: result.status, body: withChargedCost(result.body, chargedCredits), chosen: native.adapter.name, usage };
   }
   void usedSuffix;
 

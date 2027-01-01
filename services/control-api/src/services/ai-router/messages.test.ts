@@ -357,3 +357,52 @@ describe('routeMessages (native passthrough, streaming, thinking tokens)', () =>
     );
   });
 });
+
+describe('routeMessages (native passthrough) — customer-facing cost', () => {
+  const router = { name: 'provider-secondary', upstreamId: 'aws/claude-opus-4-8', promptPricePerMtok: 3, completionPricePerMtok: 15, contextLength: 200000 };
+  const call = async (nativeResult: unknown, stream: boolean) => {
+    vi.mocked(readCatalogEntry).mockResolvedValue({ canonicalId: 'anthropic/claude-opus-4.8', routers: [router] } as any);
+    vi.mocked(rankRoutersForModel).mockReturnValue([router] as any);
+    const { settleAfterCall } = await import('./billing-gate.js');
+    vi.mocked(settleAfterCall).mockClear();
+    const result = await routeMessages(
+      {
+        adapters: new Map<string, any>([['provider-secondary', {
+          name: 'provider-secondary', capabilities: { supportsNativeMessages: () => true },
+          toUpstreamId: (id: string) => id, nativeMessages: vi.fn().mockResolvedValue(nativeResult),
+        }]]),
+        redis: {} as any, platformPool: {} as any, runtimePool: {} as any,
+        markupPct: 20, markupSource: 'global', appId: 'app-1', userId: 'user-1', region: 'us-east-1',
+      } as any,
+      { model: 'anthropic/claude-opus-4.8', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }], stream },
+      { anthropicVersion: '2023-06-01' },
+    );
+    const text = result.stream ? await new Response(result.stream).text() : null;
+    return { result, text, debited: vi.mocked(settleAfterCall).mock.calls.at(-1)![2] };
+  };
+
+  it('non-streaming: usage.cost is the amount debited', async () => {
+    const { result, debited } = await call({
+      status: 200,
+      body: { id: 'msg_1', type: 'message', content: [], usage: { input_tokens: 5, output_tokens: 3, cost: 0.01 } },
+      usage: { promptTokens: 5, completionTokens: 3, totalCost: 0.01 }, providerCostUsd: 0.01,
+    }, false);
+    expect(debited).toBeCloseTo(0.012, 12);
+    expect((result.body as any).usage).toEqual({ input_tokens: 5, output_tokens: 3, cost: debited });
+  });
+
+  it('streaming: message_delta carries the amount debited and message_start leaks no upstream cost', async () => {
+    const sse = [
+      'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1000,"output_tokens":0,"cost":0.5}}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":500,"cost":0.5}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ].join('');
+    const { text, debited } = await call({ status: 200, stream: new Response(sse).body }, true);
+    const events = text!.split('\n\n').filter(Boolean).map(e => JSON.parse(e.split('\n').find(l => l.startsWith('data: '))!.slice(6)));
+    expect(events.map(e => e.type)).toEqual(['message_start', 'content_block_delta', 'message_delta', 'message_stop']);
+    expect(events[0].message.usage).toEqual({ input_tokens: 1000, output_tokens: 0 });
+    expect(debited).toBeGreaterThan(0);
+    expect(events[2].usage).toEqual({ output_tokens: 500, cost: debited });
+  });
+});

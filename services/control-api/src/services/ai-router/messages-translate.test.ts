@@ -207,3 +207,14 @@ describe('image blocks', () => {
     } as MessagesRequest, null)).toThrow(UnsupportedTranslationError);
   });
 });
+
+describe('chatCompletionResponseToMessages — charged cost', () => {
+  it('carries the charged usage.cost from the chat router through', () => {
+    const body = chatCompletionResponseToMessages('m', {
+      id: 'cc_c',
+      choices: [{ message: { role: 'assistant', content: 'x' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 2, cost: 0.0012 },
+    } as any);
+    expect(body.usage).toEqual({ input_tokens: 5, output_tokens: 2, cost: 0.0012 });
+  });
+});

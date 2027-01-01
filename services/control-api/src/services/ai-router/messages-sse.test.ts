@@ -27,3 +27,15 @@ describe('translateCcStreamToMessagesSse', () => {
     expect(out).toContain('event: message_stop');
   });
 });
+
+describe('translateCcStreamToMessagesSse — charged cost', () => {
+  it('puts the chat router\'s charged cost on message_delta usage', async () => {
+    const cc = [
+      'data: {"id":"1","choices":[{"delta":{"content":"hi"}}]}\n\n',
+      'data: {"id":"1","choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"cost":0.007}}\n\n',
+      'data: [DONE]\n\n',
+    ].join('');
+    const out = await collect(translateCcStreamToMessagesSse('m', streamOf(cc)));
+    expect(out).toMatch(/"type":"message_delta"[^\n]*"usage":\{"input_tokens":3,"output_tokens":2,"cost":0.007\}/);
+  });
+});

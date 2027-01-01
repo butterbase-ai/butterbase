@@ -24,7 +24,7 @@ export function translateCcStreamToMessagesSse(
   let blockOpen = false;
   const blockIndex = 0;
   let finishReason: string | null = null;
-  let usage: { prompt_tokens?: number; completion_tokens?: number } | null = null;
+  let usage: { prompt_tokens?: number; completion_tokens?: number; cost?: number } | null = null;
 
   function event(name: string, payload: unknown): Uint8Array {
     return encoder.encode(`event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`);
@@ -94,6 +94,8 @@ export function translateCcStreamToMessagesSse(
         usage: {
           input_tokens: usage?.prompt_tokens ?? 0,
           output_tokens: usage?.completion_tokens ?? 0,
+          // What we charged (set by the chat router on its final usage chunk).
+          ...(typeof usage?.cost === 'number' ? { cost: usage.cost } : {}),
         },
       }));
       controller.enqueue(event('message_stop', { type: 'message_stop' }));
